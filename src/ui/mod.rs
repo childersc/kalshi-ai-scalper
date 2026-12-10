@@ -1,0 +1,1587 @@
+use crate::config::{Config, SpeedPreset, StrategyMode, TradingMode};
+use crate::engine::{AppSnapshot, Engine, APP_VERSION};
+use crate::kalshi;
+use crate::ledger::OpenPosition;
+use chrono::Utc;
+use eframe::egui::{self, Color32, CornerRadius, FontId, RichText, Stroke, Vec2};
+use egui_plot::{HLine, Legend, Line, Plot, PlotPoints};
+use std::fs;
+use std::path::PathBuf;
+
+// Pro-Terminal Dark Palette
+const BG_CANVAS: Color32 = Color32::from_rgb(10, 14, 22);
+const BG_PANEL: Color32 = Color32::from_rgb(16, 22, 34);
+const BG_CARD: Color32 = Color32::from_rgb(22, 30, 46);
+const BORDER: Color32 = Color32::from_rgb(38, 50, 72);
+const TEXT_PRI: Color32 = Color32::from_rgb(235, 241, 250);
+const TEXT_MUTED: Color32 = Color32::from_rgb(142, 158, 182);
+const GREEN: Color32 = Color32::from_rgb(34, 197, 94);
+const RED: Color32 = Color32::from_rgb(239, 68, 68);
+const CYAN: Color32 = Color32::from_rgb(56, 189, 248);
+const AMBER: Color32 = Color32::from_rgb(245, 158, 11);
+const PURPLE: Color32 = Color32::from_rgb(168, 85, 247);
+
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum ChartTab {
+    LivePrice,
+    EquityCurve,
+}
+
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum BottomTab {
+    ClosedTrades,
+    Executions,
+    LiveTape,
+    BotLog,
+}
+
+pub struct ScalperApp {
+    engine: Engine,
+    rt: tokio::runtime::Handle,
+    data_dir: PathBuf,
+
+    // Local UI interaction state
+    market_search: String,
+    asset_filter: String,
+    manual_qty_text: String,
+    chart_tab: ChartTab,
+    bottom_tab: BottomTab,
+
+    // Modals
+    show_settings: bool,
+    settings_draft: Config,
+    kalshi_test_status: String,
+    ollama_test_status: String,
+    show_kill_confirm: bool,
+    show_live_start_confirm: bool,
+    show_reset_paper: bool,
+    reset_paper_amt: String,
+}
+
+impl ScalperApp {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        engine: Engine,
+        rt: tokio::runtime::Handle,
+        data_dir: PathBuf,
+    ) -> Self {
+        apply_terminal_theme(&cc.egui_ctx);
+        let cfg = engine.cfg_store.get();
+        Self {
+            engine,
+            rt,
+            data_dir,
+            market_search: String::new(),
+            asset_filter: String::new(),
+            manual_qty_text: "0".into(),
+            chart_tab: ChartTab::LivePrice,
+            bottom_tab: BottomTab::ClosedTrades,
+            show_settings: false,
+            settings_draft: cfg,
+            kalshi_test_status: String::new(),
+            ollama_test_status: String::new(),
+            show_kill_confirm: false,
+            show_live_start_confirm: false,
+            show_reset_paper: false,
+            reset_paper_amt: "12.00".into(),
+        }
+    }
+}
+
+impl eframe::App for ScalperApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Smooth live refresh (100ms when open position/countdown or running, 250ms idle feed)
+        let snap = self.engine.snapshot();
+        let repaint_ms = if snap.running || !snap.open_positions.is_empty() {
+            100
+        } else {
+            250
+        };
+        ctx.request_repaint_after(std::time::Duration::from_millis(repaint_ms));
+
+        self.render_top_bar(ctx, &snap);
+        self.render_kpi_bar(ctx, &snap);
+        self.render_left_panel(ctx, &snap);
+        self.render_right_panel(ctx, &snap);
+        self.render_center_panel(ctx, &snap);
+
+        if self.show_settings {
+            self.render_settings_window(ctx, &snap);
+        }
+        if self.show_kill_confirm {
+            self.render_kill_confirm(ctx);
+        }
+        if self.show_live_start_confirm {
+            self.render_live_start_confirm(ctx, &snap);
+        }
+        if self.show_reset_paper {
+            self.render_reset_paper_modal(ctx);
+        }
+    }
+}
+
+impl ScalperApp {
+    fn render_top_bar(&mut self, ctx: &egui::Context, snap: &AppSnapshot) {
+        egui::TopBottomPanel::top("top_bar")
+            .frame(
+                egui::Frame::new()
+                    .fill(BG_PANEL)
+                    .inner_margin(egui::Margin::symmetric(10, 7))
+                    .stroke(Stroke::new(1.0_f32, BORDER)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("K")
+                            .strong()
+                            .size(16.0)
+                            .color(Color32::BLACK)
+                            .background_color(CYAN),
+                    );
+                    ui.label(
+                        RichText::new("Kalshi Perps AI Scalper")
+                            .strong()
+                            .size(15.0)
+                            .color(TEXT_PRI),
+                    );
+                    pill(ui, &format!("v{}", APP_VERSION), CYAN, BG_CARD);
+
+                    let mode_col = match snap.config.mode {
+                        TradingMode::Live => RED,
+                        TradingMode::Demo => AMBER,
+                        TradingMode::Paper => CYAN,
+                    };
+                    pill(ui, snap.config.mode.as_str(), mode_col, BG_CARD);
+
+                    let status_col = if snap.running { GREEN } else { TEXT_MUTED };
+                    pill(
+                        ui,
+                        if snap.running { "TRADING" } else { "LIVE FEED" },
+                        status_col,
+                        BG_CARD,
+                    );
+
+                    // Active Ticker + Poll Latency
+                    let lev_txt = snap
+                        .active_market
+                        .as_ref()
+                        .map(|m| format!("{} ({:.1}x)", m.asset_class, m.leverage_estimate))
+                        .unwrap_or_default();
+                    pill(
+                        ui,
+                        &format!("{} {} • {}ms #{}", snap.config.active_ticker, lev_txt, snap.last_poll_ms, snap.tick_seq),
+                        TEXT_PRI,
+                        BG_CARD,
+                    );
+
+                    // Top Auto-Close Countdown Pill (for first open position)
+                    if let Some(pos) = snap.open_positions.first() {
+                        let max_sec = snap.config.max_hold_seconds as f64;
+                        let elapsed = (Utc::now() - pos.opened_at).num_milliseconds().max(0) as f64 / 1000.0;
+                        let rem = (max_sec - elapsed).max(0.0);
+                        let (txt, col) = if rem <= 0.0 {
+                            if snap.running {
+                                (format!("⏱ {} CLOSING...", pos.ticker), RED)
+                            } else {
+                                (format!("⏱ {} PAUSED (TIME UP)", pos.ticker), AMBER)
+                            }
+                        } else {
+                            let c = if rem <= 10.0 { RED } else if rem <= 30.0 { AMBER } else { CYAN };
+                            (format!("⏱ {} {}", pos.ticker, fmt_mmss(rem)), c)
+                        };
+                        pill(ui, &txt, col, Color32::from_rgb(30, 20, 28));
+                    }
+
+                    // Right-aligned Action Buttons
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("⚙ Settings").clicked() {
+                            self.settings_draft = self.engine.cfg_store.get();
+                            self.kalshi_test_status.clear();
+                            self.ollama_test_status.clear();
+                            self.show_settings = true;
+                        }
+
+                        if let Some(ref upd) = snap.update_info {
+                            if upd.update_available {
+                                let btn = egui::Button::new(
+                                    RichText::new(format!("⬆ Update v{}", upd.latest_version))
+                                        .strong()
+                                        .color(Color32::BLACK),
+                                )
+                                .fill(GREEN);
+                                if ui.add(btn).clicked() {
+                                    let eng = self.engine.clone();
+                                    self.rt.spawn(async move {
+                                        if let Err(e) = eng.apply_update().await {
+                                            eng.set_toast(format!("Update failed: {}", e), true);
+                                        }
+                                    });
+                                }
+                            }
+                        }
+
+                        let kill_btn = egui::Button::new(
+                            RichText::new("⚡ KILL SWITCH").strong().color(Color32::WHITE),
+                        )
+                        .fill(Color32::from_rgb(185, 28, 28));
+                        if ui.add(kill_btn).clicked() {
+                            self.show_kill_confirm = true;
+                        }
+
+                        if snap.running {
+                            let stop_btn = egui::Button::new(
+                                RichText::new("■ Stop Bot").strong().color(Color32::BLACK),
+                            )
+                            .fill(AMBER);
+                            if ui.add(stop_btn).clicked() {
+                                self.engine.stop_bot("");
+                            }
+                        } else {
+                            let start_btn = egui::Button::new(
+                                RichText::new("▶ Start Bot").strong().color(Color32::BLACK),
+                            )
+                            .fill(GREEN);
+                            if ui.add(start_btn).clicked() {
+                                if snap.config.mode == TradingMode::Live {
+                                    self.show_live_start_confirm = true;
+                                } else if let Err(e) = self.engine.start_bot() {
+                                    self.engine.set_toast(e.to_string(), true);
+                                }
+                            }
+                        }
+                    });
+                });
+
+                // Status / Toast / Error Line
+                ui.add_space(3.0);
+                ui.horizontal(|ui| {
+                    let dot_col = if snap.last_poll_error.is_empty() { GREEN } else { RED };
+                    ui.label(RichText::new("●").color(dot_col));
+                    ui.label(
+                        RichText::new(&snap.pipeline_note)
+                            .small()
+                            .color(TEXT_MUTED),
+                    );
+                    if !snap.last_poll_error.is_empty() {
+                        ui.label(
+                            RichText::new(format!("  ⚠ {}", snap.last_poll_error))
+                                .small()
+                                .color(RED),
+                        );
+                    }
+                    if let Some((ref msg, is_err, ts)) = snap.toast_message {
+                        if (Utc::now() - ts).num_seconds() < 6 {
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new(msg)
+                                        .small()
+                                        .strong()
+                                        .color(if is_err { RED } else { GREEN }),
+                                );
+                            });
+                        }
+                    }
+                });
+            });
+    }
+
+    fn render_kpi_bar(&self, ctx: &egui::Context, snap: &AppSnapshot) {
+        egui::TopBottomPanel::top("kpi_bar")
+            .frame(
+                egui::Frame::new()
+                    .fill(BG_CANVAS)
+                    .inner_margin(egui::Margin::symmetric(10, 6)),
+            )
+            .show(ctx, |ui| {
+                let st = &snap.stats;
+                ui.columns(6, |cols| {
+                    kpi_card(
+                        &mut cols[0],
+                        "EQUITY / COLLATERAL",
+                        &format!("${:.2}", st.equity_usd),
+                        TEXT_PRI,
+                        &format!("Free: ${:.2} | Start: ${:.2}", st.available_cash_usd, st.starting_bankroll_usd),
+                    );
+                    let r_col = if st.realized_net_pnl_usd > 0.0 {
+                        GREEN
+                    } else if st.realized_net_pnl_usd < 0.0 {
+                        RED
+                    } else {
+                        TEXT_PRI
+                    };
+                    kpi_card(
+                        &mut cols[1],
+                        "REALIZED NET P&L",
+                        &format!("{:+.4}", st.realized_net_pnl_usd),
+                        r_col,
+                        &format!("ROI: {:+.2}% | Today: ${:+.4}", st.roi_pct, st.daily_net_pnl_usd),
+                    );
+                    let u_col = if st.unrealized_pnl_usd > 0.0 {
+                        GREEN
+                    } else if st.unrealized_pnl_usd < 0.0 {
+                        RED
+                    } else {
+                        TEXT_PRI
+                    };
+                    kpi_card(
+                        &mut cols[2],
+                        "UNREALIZED P&L",
+                        &format!("${:+.4}", st.unrealized_pnl_usd),
+                        u_col,
+                        &format!("Margin: ${:.2} | Notional: ${:.2}", st.locked_margin_usd, st.open_notional_usd),
+                    );
+                    kpi_card(
+                        &mut cols[3],
+                        "WIN / LOSS RECORD",
+                        &format!("{}W - {}L", st.wins, st.losses),
+                        if st.wins >= st.losses && st.wins > 0 { GREEN } else if st.losses > st.wins { RED } else { TEXT_PRI },
+                        &format!("Win Rate: {:.1}% | Streak: {:+}", st.win_rate_pct, st.current_streak),
+                    );
+                    kpi_card(
+                        &mut cols[4],
+                        "PROFIT FACTOR / EXP",
+                        &format!("{:.2}", st.profit_factor),
+                        CYAN,
+                        &format!("Avg W: ${:.4} | L: ${:.4}", st.avg_win_usd, st.avg_loss_usd),
+                    );
+                    kpi_card(
+                        &mut cols[5],
+                        "FEES / MAX DD",
+                        &format!("${:.4}", st.total_fees_usd),
+                        AMBER,
+                        &format!("Max Drawdown: ${:.4}", st.max_drawdown_usd),
+                    );
+                });
+            });
+    }
+
+    fn render_left_panel(&mut self, ctx: &egui::Context, snap: &AppSnapshot) {
+        egui::SidePanel::left("left_panel")
+            .default_width(275.0)
+            .min_width(240.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(BG_PANEL)
+                    .inner_margin(egui::Margin::same(8))
+                    .stroke(Stroke::new(1.0_f32, BORDER)),
+            )
+            .show(ctx, |ui| {
+                // --- TOP HALF: PERPS INSTRUMENT EXPLORER ---
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Perps Explorer").strong().color(TEXT_PRI));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("↻").on_hover_text("Refresh Kalshi Perps").clicked() {
+                            let eng = self.engine.clone();
+                            self.rt.spawn(async move {
+                                let _ = eng.refresh_markets().await;
+                            });
+                        }
+                        ui.label(
+                            RichText::new(format!("{} live", snap.all_markets.len()))
+                                .small()
+                                .color(TEXT_MUTED),
+                        );
+                    });
+                });
+
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    for (label, cls) in [
+                        ("Top", ""),
+                        ("Crypto", "Crypto"),
+                        ("Equities", "Equities"),
+                        ("Indices", "Indices"),
+                        ("Metals", "Metals"),
+                        ("FX", "FX"),
+                        ("Energy", "Energy"),
+                    ] {
+                        let active = self.asset_filter == cls;
+                        let btn = egui::Button::new(
+                            RichText::new(label)
+                                .small()
+                                .color(if active { Color32::BLACK } else { TEXT_PRI }),
+                        )
+                        .fill(if active { CYAN } else { BG_CARD });
+                        if ui.add(btn).clicked() {
+                            self.asset_filter = cls.to_string();
+                        }
+                    }
+                });
+
+                ui.add_space(4.0);
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.market_search)
+                        .hint_text("Filter Perp (BTC, NVDA, GOLD...)")
+                        .desired_width(f32::INFINITY),
+                );
+                ui.add_space(4.0);
+
+                let q = self.market_search.trim().to_lowercase();
+                let list_h = (ui.available_height() * 0.44).max(160.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("perps_explorer_scroll")
+                    .max_height(list_h)
+                    .show(ui, |ui| {
+                        for m in snap.all_markets.iter().filter(|m| {
+                            (self.asset_filter.is_empty()
+                                || m.asset_class.eq_ignore_ascii_case(&self.asset_filter))
+                                && (q.is_empty()
+                                    || m.ticker.to_lowercase().contains(&q)
+                                    || m.title.to_lowercase().contains(&q)
+                                    || m.underlying_ticker.to_lowercase().contains(&q))
+                        }).take(80) {
+                            let selected = m.ticker.eq_ignore_ascii_case(&snap.config.active_ticker);
+                            let frame = egui::Frame::new()
+                                .fill(if selected { Color32::from_rgb(24, 44, 68) } else { BG_CARD })
+                                .corner_radius(CornerRadius::same(5))
+                                .stroke(Stroke::new(1.0_f32, if selected { CYAN } else { BORDER }))
+                                .inner_margin(egui::Margin::symmetric(7, 5));
+                            let resp = frame
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new(&m.ticker).strong().monospace().color(TEXT_PRI));
+                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                            ui.label(
+                                                RichText::new(format!("${:.4}", m.bid_f64()))
+                                                    .small()
+                                                    .monospace()
+                                                    .color(GREEN),
+                                            );
+                                        });
+                                    });
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(format!("{} • {:.1}x", m.asset_class, m.leverage_estimate))
+                                                .small()
+                                                .color(TEXT_MUTED),
+                                        );
+                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                            let vol_m = m.vol_24h_usd() / 1_000_000.0;
+                                            ui.label(
+                                                RichText::new(format!("24h ${:.1}M", vol_m))
+                                                    .small()
+                                                    .monospace()
+                                                    .color(TEXT_MUTED),
+                                            );
+                                        });
+                                    });
+                                })
+                                .response
+                                .interact(egui::Sense::click());
+                            if resp.clicked() {
+                                let tkr = m.ticker.clone();
+                                let eng = self.engine.clone();
+                                self.rt.spawn(async move {
+                                    if let Err(e) = eng.select_instrument(&tkr).await {
+                                        eng.set_toast(e.to_string(), true);
+                                    }
+                                });
+                            }
+                            ui.add_space(3.0);
+                        }
+                    });
+
+                ui.separator();
+
+                // --- BOTTOM HALF: LIVE POSITIONS & AUTO-CLOSE COUNTDOWN ---
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Live Positions & Timer").strong().color(TEXT_PRI));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let cnt = snap.open_positions.len();
+                        let badge_txt = if cnt == 0 {
+                            "FLAT".to_string()
+                        } else {
+                            format!("{} OPEN", cnt)
+                        };
+                        pill(
+                            ui,
+                            &badge_txt,
+                            if cnt == 0 { TEXT_MUTED } else { GREEN },
+                            BG_CARD,
+                        );
+                    });
+                });
+
+                // 1-Click Hold Max Timer Pills
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Hold Max:").small().color(TEXT_MUTED));
+                    for (lbl, secs) in [("15s", 15u64), ("30s", 30), ("60s", 60), ("3m", 180)] {
+                        let active = snap.config.max_hold_seconds == secs;
+                        let btn = egui::Button::new(
+                            RichText::new(lbl)
+                                .small()
+                                .color(if active { Color32::BLACK } else { TEXT_PRI }),
+                        )
+                        .fill(if active { CYAN } else { BG_CARD });
+                        if ui.add(btn).clicked() {
+                            self.engine.set_hold_seconds(secs);
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+
+                egui::ScrollArea::vertical()
+                    .id_salt("positions_scroll")
+                    .max_height((ui.available_height() - 62.0).max(110.0))
+                    .show(ui, |ui| {
+                        if snap.open_positions.is_empty() {
+                            ui.label(RichText::new("No open Perps position.").small().color(TEXT_MUTED));
+                        } else {
+                            for pos in &snap.open_positions {
+                                self.render_position_card(ui, snap, pos);
+                                ui.add_space(5.0);
+                            }
+                        }
+                    });
+
+                ui.separator();
+                // Manual Trade Quick Controls
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Qty:").small().color(TEXT_MUTED));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.manual_qty_text)
+                            .desired_width(48.0)
+                            .hint_text("0=auto"),
+                    );
+                    let qty = self.manual_qty_text.trim().parse::<f64>().unwrap_or(0.0);
+                    if ui
+                        .add(egui::Button::new(RichText::new("Long").strong().color(Color32::BLACK)).fill(GREEN))
+                        .clicked()
+                    {
+                        let eng = self.engine.clone();
+                        self.rt.spawn(async move {
+                            if let Err(e) = eng.manual_trade("LONG", qty).await {
+                                eng.set_toast(e.to_string(), true);
+                            }
+                        });
+                    }
+                    if ui
+                        .add(egui::Button::new(RichText::new("Short").strong().color(Color32::WHITE)).fill(RED))
+                        .clicked()
+                    {
+                        let eng = self.engine.clone();
+                        self.rt.spawn(async move {
+                            if let Err(e) = eng.manual_trade("SHORT", qty).await {
+                                eng.set_toast(e.to_string(), true);
+                            }
+                        });
+                    }
+                    if ui.button("Close").clicked() {
+                        let eng = self.engine.clone();
+                        let tkr = snap
+                            .open_positions
+                            .first()
+                            .map(|p| p.ticker.clone())
+                            .unwrap_or_else(|| snap.config.active_ticker.clone());
+                        self.rt.spawn(async move {
+                            if let Err(e) = eng.manual_close_position(&tkr, "Manual close").await {
+                                eng.set_toast(e.to_string(), true);
+                            }
+                        });
+                    }
+                });
+            });
+    }
+
+    fn render_position_card(&self, ui: &mut egui::Ui, snap: &AppSnapshot, pos: &OpenPosition) {
+        let side_col = if pos.side == "LONG" { GREEN } else { RED };
+        let pnl_col = if pos.unrealized_pnl_usd >= 0.0 { GREEN } else { RED };
+        let max_sec = snap.config.max_hold_seconds.max(5) as f64;
+        let elapsed = (Utc::now() - pos.opened_at).num_milliseconds().max(0) as f64 / 1000.0;
+        let rem = (max_sec - elapsed).max(0.0);
+        let frac = (rem / max_sec).clamp(0.0, 1.0) as f32;
+
+        egui::Frame::new()
+            .fill(BG_CARD)
+            .corner_radius(CornerRadius::same(6))
+            .stroke(Stroke::new(1.0_f32, side_col))
+            .inner_margin(egui::Margin::same(7))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("{} {} {:.2}", pos.ticker, pos.side, pos.qty))
+                            .strong()
+                            .monospace()
+                            .color(side_col),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Close").clicked() {
+                            let eng = self.engine.clone();
+                            let tkr = pos.ticker.clone();
+                            self.rt.spawn(async move {
+                                if let Err(e) = eng.manual_close_position(&tkr, "Manual card close").await {
+                                    eng.set_toast(e.to_string(), true);
+                                }
+                            });
+                        }
+                        if !pos.ticker.eq_ignore_ascii_case(&snap.config.active_ticker)
+                            && ui.small_button("Chart").clicked()
+                        {
+                            let eng = self.engine.clone();
+                            let tkr = pos.ticker.clone();
+                            self.rt.spawn(async move {
+                                let _ = eng.select_instrument(&tkr).await;
+                            });
+                        }
+                    });
+                });
+
+                // Live Countdown Progress Bar
+                let timer_txt = if rem <= 0.0 {
+                    if snap.running { "CLOSING NOW".into() } else { "TIME UP (PAUSED)".into() }
+                } else {
+                    format!("{} left", fmt_mmss(rem))
+                };
+                let bar_col = if rem <= 10.0 { RED } else if rem <= 30.0 { AMBER } else { CYAN };
+                ui.add(
+                    egui::ProgressBar::new(frac)
+                        .fill(bar_col)
+                        .text(RichText::new(format!("⏱ {} ({:.0}s/{:.0}s)", timer_txt, elapsed, max_sec)).small().monospace()),
+                );
+
+                ui.add_space(3.0);
+                ui.label(
+                    RichText::new(format!(
+                        "Entry ${:.4} → Mark ${:.4}",
+                        pos.entry_price, pos.current_mark_price
+                    ))
+                    .small()
+                    .monospace()
+                    .color(TEXT_PRI),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "Unreal: ${:+.4} ({:+.1} bps) • Peak {:+.1} bps",
+                        pos.unrealized_pnl_usd, pos.unrealized_bps, pos.best_favorable_bps
+                    ))
+                    .small()
+                    .monospace()
+                    .color(pnl_col),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "Margin: ${:.2} ({:.1}x) | TP +{:.0} / SL -{:.0} bps",
+                        pos.margin_used_usd, pos.leverage, snap.config.take_profit_bps, snap.config.stop_loss_bps
+                    ))
+                    .small()
+                    .monospace()
+                    .color(TEXT_MUTED),
+                );
+            });
+    }
+
+    fn render_right_panel(&mut self, ctx: &egui::Context, snap: &AppSnapshot) {
+        egui::SidePanel::right("right_panel")
+            .default_width(305.0)
+            .min_width(265.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(BG_PANEL)
+                    .inner_margin(egui::Margin::same(8))
+                    .stroke(Stroke::new(1.0_f32, BORDER)),
+            )
+            .show(ctx, |ui| {
+                // --- ORDERBOOK LADDER ---
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Perps Orderbook").strong().color(TEXT_PRI));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let sp = snap.active_book.as_ref().map(|b| b.spread_bps).unwrap_or(0.0);
+                        ui.label(
+                            RichText::new(format!("Spread: {:.1} bps", sp))
+                                .small()
+                                .monospace()
+                                .color(CYAN),
+                        );
+                    });
+                });
+                ui.add_space(3.0);
+
+                if let Some(ref ob) = snap.active_book {
+                    let asks: Vec<_> = ob.asks.iter().take(6).rev().collect();
+                    let bids: Vec<_> = ob.bids.iter().take(6).collect();
+                    let max_q = asks
+                        .iter()
+                        .chain(bids.iter())
+                        .map(|l| l.qty)
+                        .fold(1.0f64, f64::max);
+
+                    for a in asks {
+                        ob_row(ui, a.price, a.qty, max_q, RED);
+                    }
+                    egui::Frame::new()
+                        .fill(BG_CARD)
+                        .inner_margin(egui::Margin::symmetric(6, 3))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "MID ${:.4}  ({:.4} / {:.4})",
+                                        ob.mid_price, ob.best_bid, ob.best_ask
+                                    ))
+                                    .small()
+                                    .strong()
+                                    .monospace()
+                                    .color(CYAN),
+                                );
+                            });
+                        });
+                    for b in bids {
+                        ob_row(ui, b.price, b.qty, max_q, GREEN);
+                    }
+                } else {
+                    ui.label(RichText::new("Loading live Perps book...").small().color(TEXT_MUTED));
+                }
+
+                ui.add_space(6.0);
+                ui.separator();
+
+                // --- LOCAL OLLAMA AI BRAIN ---
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Local Ollama AI Brain").strong().color(TEXT_PRI));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let (lbl, col) = if snap.ai_thinking {
+                            ("THINKING...", PURPLE)
+                        } else if snap.ollama_timed_out {
+                            ("SLOW / TIMEOUT", AMBER)
+                        } else if snap.ollama_connected {
+                            ("CONNECTED", GREEN)
+                        } else {
+                            ("OFFLINE", AMBER)
+                        };
+                        pill(ui, lbl, col, BG_CARD);
+                    });
+                });
+
+                // 1-Click Speed Presets
+                ui.add_space(3.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Speed:").small().color(TEXT_MUTED));
+                    if ui.small_button("⚡ Turbo").on_hover_text("200ms loop, Taker IOC, 30s hold").clicked() {
+                        self.engine.apply_speed_preset(SpeedPreset::Turbo);
+                    }
+                    if ui.small_button("🚀 Fast").on_hover_text("350ms loop, Taker IOC, 60s hold").clicked() {
+                        self.engine.apply_speed_preset(SpeedPreset::Fast);
+                    }
+                    if ui.small_button("⚖ Balanced").on_hover_text("750ms loop, Maker-first, 3m hold").clicked() {
+                        self.engine.apply_speed_preset(SpeedPreset::Balanced);
+                    }
+                });
+
+                ui.add_space(4.0);
+                // Model Dropdown
+                let mut cur_model = snap.config.ollama_model.clone();
+                egui::ComboBox::from_id_salt("quick_ollama_model")
+                    .selected_text(&cur_model)
+                    .width(ui.available_width())
+                    .show_ui(ui, |ui| {
+                        for m in &snap.ollama_models {
+                            let tag = if crate::ollama::is_slow_vision_model(&m.name) {
+                                format!("{} (vision/slow)", m.name)
+                            } else {
+                                m.name.clone()
+                            };
+                            if ui.selectable_value(&mut cur_model, m.name.clone(), tag).changed() {
+                                let _ = self.engine.cfg_store.update(|c| c.ollama_model = cur_model.clone());
+                                self.engine.reload_clients();
+                            }
+                        }
+                    });
+
+                // Strategy Mode Dropdown
+                let mut cur_strat = snap.config.strategy_mode;
+                egui::ComboBox::from_id_salt("quick_strategy_mode")
+                    .selected_text(cur_strat.label())
+                    .width(ui.available_width())
+                    .show_ui(ui, |ui| {
+                        for sm in [
+                            StrategyMode::HybridAI,
+                            StrategyMode::QuantOnly,
+                            StrategyMode::AIAutonomous,
+                        ] {
+                            if ui.selectable_value(&mut cur_strat, sm, sm.label()).changed() {
+                                let _ = self.engine.cfg_store.update(|c| c.strategy_mode = cur_strat);
+                                self.engine.publish_snapshot();
+                            }
+                        }
+                    });
+
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let ask_btn = egui::Button::new(
+                        RichText::new("⚡ Ask Ollama Now").strong().color(Color32::BLACK),
+                    )
+                    .fill(GREEN);
+                    if ui.add(ask_btn).clicked() {
+                        if let Err(e) = self.engine.trigger_ai_analysis_now(&self.rt) {
+                            self.engine.set_toast(e.to_string(), true);
+                        }
+                    }
+                    if ui.button("↻").on_hover_text("Refresh Ollama Models").clicked() {
+                        let eng = self.engine.clone();
+                        self.rt.spawn(async move {
+                            let _ = eng.check_ollama().await;
+                        });
+                    }
+                });
+
+                if crate::ollama::is_slow_vision_model(&snap.config.ollama_model)
+                    && snap.config.strategy_mode != StrategyMode::QuantOnly
+                {
+                    ui.add_space(3.0);
+                    ui.label(
+                        RichText::new("💡 Vision model detected — for fastest scalps run 'ollama pull qwen2.5:3b' or use Quant Only (0ms).")
+                            .small()
+                            .color(AMBER),
+                    );
+                }
+
+                if !snap.last_ollama_error.is_empty() {
+                    ui.add_space(3.0);
+                    egui::Frame::new()
+                        .fill(Color32::from_rgb(55, 22, 26))
+                        .corner_radius(CornerRadius::same(4))
+                        .inner_margin(egui::Margin::same(6))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(format!("⚠ {}", snap.last_ollama_error))
+                                    .small()
+                                    .color(Color32::from_rgb(254, 202, 202)),
+                            );
+                        });
+                }
+
+                ui.add_space(5.0);
+                if let Some(ref d) = snap.last_ai {
+                    let ac = match d.action.as_str() {
+                        "LONG" => GREEN,
+                        "SHORT" => RED,
+                        "EXIT" => AMBER,
+                        _ => TEXT_MUTED,
+                    };
+                    egui::Frame::new()
+                        .fill(BG_CARD)
+                        .corner_radius(CornerRadius::same(5))
+                        .stroke(Stroke::new(1.0_f32, BORDER))
+                        .inner_margin(egui::Margin::same(6))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!("{} ({:.0}%)", d.action, d.confidence * 100.0))
+                                        .strong()
+                                        .monospace()
+                                        .color(ac),
+                                );
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.label(
+                                        RichText::new(format!("{} • {}ms", d.entry_style, d.latency_ms))
+                                            .small()
+                                            .monospace()
+                                            .color(TEXT_MUTED),
+                                    );
+                                });
+                            });
+                            ui.label(RichText::new(&d.reasoning).small().color(TEXT_PRI));
+                        });
+                }
+
+                ui.add_space(4.0);
+                ui.label(RichText::new("Recent AI Decisions").small().color(TEXT_MUTED));
+                egui::ScrollArea::vertical()
+                    .id_salt("ai_hist_scroll")
+                    .show(ui, |ui| {
+                        for d in snap.ai_history.iter().skip(1).take(12) {
+                            ui.label(
+                                RichText::new(format!(
+                                    "[{}] {} ({:.0}%) — {}",
+                                    d.timestamp.format("%H:%M:%S"),
+                                    d.action,
+                                    d.confidence * 100.0,
+                                    d.reasoning
+                                ))
+                                .small()
+                                .color(TEXT_MUTED),
+                            );
+                        }
+                    });
+            });
+    }
+
+    fn render_center_panel(&mut self, ctx: &egui::Context, snap: &AppSnapshot) {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(BG_CANVAS).inner_margin(egui::Margin::same(8)))
+            .show(ctx, |ui| {
+                // --- CHART HEADER ---
+                ui.horizontal(|ui| {
+                    let title = snap
+                        .active_market
+                        .as_ref()
+                        .map(|m| format!("{} — {} ({})", m.ticker, m.title, m.asset_class))
+                        .unwrap_or_else(|| snap.config.active_ticker.clone());
+                    ui.label(RichText::new(title).strong().size(14.0).color(TEXT_PRI));
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("🌐 Open TradingView").clicked() {
+                            let url = kalshi::tradingview_url_for_perp(
+                                &snap.config.active_ticker,
+                                snap.active_market.as_ref(),
+                            );
+                            let _ = open::that(url);
+                        }
+                        if ui
+                            .selectable_label(self.chart_tab == ChartTab::EquityCurve, "Equity Curve")
+                            .clicked()
+                        {
+                            self.chart_tab = ChartTab::EquityCurve;
+                        }
+                        if ui
+                            .selectable_label(self.chart_tab == ChartTab::LivePrice, "Live Price + Positions")
+                            .clicked()
+                        {
+                            self.chart_tab = ChartTab::LivePrice;
+                        }
+                    });
+                });
+
+                // --- 60 FPS NATIVE GPU PLOT ---
+                let chart_h = (ui.available_height() * 0.50).max(200.0);
+                egui::Frame::new()
+                    .fill(BG_PANEL)
+                    .corner_radius(CornerRadius::same(6))
+                    .stroke(Stroke::new(1.0_f32, BORDER))
+                    .inner_margin(egui::Margin::same(6))
+                    .show(ui, |ui| {
+                        match self.chart_tab {
+                            ChartTab::LivePrice => {
+                                let t0 = snap
+                                    .price_history
+                                    .first()
+                                    .map(|p| p.ts_sec)
+                                    .unwrap_or(0.0);
+                                let mid_pts: PlotPoints = snap
+                                    .price_history
+                                    .iter()
+                                    .map(|p| [p.ts_sec - t0, p.mid])
+                                    .collect();
+                                let bid_pts: PlotPoints = snap
+                                    .price_history
+                                    .iter()
+                                    .filter(|p| p.bid > 0.0)
+                                    .map(|p| [p.ts_sec - t0, p.bid])
+                                    .collect();
+                                let ask_pts: PlotPoints = snap
+                                    .price_history
+                                    .iter()
+                                    .filter(|p| p.ask > 0.0)
+                                    .map(|p| [p.ts_sec - t0, p.ask])
+                                    .collect();
+
+                                let active_pos = snap
+                                    .open_positions
+                                    .iter()
+                                    .find(|p| p.ticker.eq_ignore_ascii_case(&snap.config.active_ticker));
+
+                                Plot::new("native_live_price_plot")
+                                    .height(chart_h)
+                                    .legend(Legend::default())
+                                    .x_axis_label("Seconds")
+                                    .y_axis_label("Contract Price ($)")
+                                    .show(ui, |plot_ui| {
+                                        plot_ui.line(Line::new(mid_pts).name("Mid").color(CYAN).width(2.0_f32));
+                                        plot_ui.line(Line::new(bid_pts).name("Bid").color(GREEN).width(1.2_f32));
+                                        plot_ui.line(Line::new(ask_pts).name("Ask").color(RED).width(1.2_f32));
+
+                                        if let Some(pos) = active_pos {
+                                            let tp = if pos.side == "LONG" {
+                                                pos.entry_price * (1.0 + snap.config.take_profit_bps / 10_000.0)
+                                            } else {
+                                                pos.entry_price * (1.0 - snap.config.take_profit_bps / 10_000.0)
+                                            };
+                                            let sl = if pos.side == "LONG" {
+                                                pos.entry_price * (1.0 - snap.config.stop_loss_bps / 10_000.0)
+                                            } else {
+                                                pos.entry_price * (1.0 + snap.config.stop_loss_bps / 10_000.0)
+                                            };
+                                            plot_ui.hline(
+                                                HLine::new(pos.entry_price)
+                                                    .name(format!("ENTRY ${:.4}", pos.entry_price))
+                                                    .color(AMBER)
+                                                    .width(1.5_f32),
+                                            );
+                                            plot_ui.hline(
+                                                HLine::new(tp)
+                                                    .name(format!("TP ${:.4}", tp))
+                                                    .color(GREEN)
+                                                    .style(egui_plot::LineStyle::dashed_dense()),
+                                            );
+                                            plot_ui.hline(
+                                                HLine::new(sl)
+                                                    .name(format!("SL ${:.4}", sl))
+                                                    .color(RED)
+                                                    .style(egui_plot::LineStyle::dashed_dense()),
+                                            );
+                                        }
+                                    });
+                            }
+                            ChartTab::EquityCurve => {
+                                let pts: PlotPoints = snap
+                                    .stats
+                                    .equity_curve
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(i, p)| [i as f64, p.equity_usd])
+                                    .collect();
+                                Plot::new("native_equity_plot")
+                                    .height(chart_h)
+                                    .legend(Legend::default())
+                                    .x_axis_label("Trade #")
+                                    .y_axis_label("Equity ($)")
+                                    .show(ui, |plot_ui| {
+                                        plot_ui.line(Line::new(pts).name("Equity ($)").color(GREEN).width(2.2_f32));
+                                        plot_ui.hline(
+                                            HLine::new(snap.stats.starting_bankroll_usd)
+                                                .name("Starting Bankroll")
+                                                .color(TEXT_MUTED)
+                                                .style(egui_plot::LineStyle::dashed_dense()),
+                                        );
+                                    });
+                            }
+                        }
+                    });
+
+                ui.add_space(6.0);
+                // --- QUANT MICROSTRUCTURE STRIP ---
+                egui::Frame::new()
+                    .fill(BG_PANEL)
+                    .corner_radius(CornerRadius::same(5))
+                    .stroke(Stroke::new(1.0_f32, BORDER))
+                    .inner_margin(egui::Margin::symmetric(8, 5))
+                    .show(ui, |ui| {
+                        let s = &snap.last_snap;
+                        let q = &snap.last_quant;
+                        ui.horizontal_wrapped(|ui| {
+                            metric_inline(ui, "OBI", &format!("{:+.2}", s.obi), if s.obi > 0.1 { GREEN } else if s.obi < -0.1 { RED } else { TEXT_PRI });
+                            metric_inline(ui, "TAPE", &format!("{:+.2}", s.tape_delta), if s.tape_delta > 0.1 { GREEN } else if s.tape_delta < -0.1 { RED } else { TEXT_PRI });
+                            metric_inline(ui, "BASIS", &format!("{:+.1}bps", s.basis_bps), CYAN);
+                            metric_inline(ui, "RSI14", &format!("{:.1}", s.rsi14), TEXT_PRI);
+                            metric_inline(ui, "FEES(M/T)", &format!("{:.0}/{:.0}bps", s.maker_rt_fee_bps, s.taker_rt_fee_bps), AMBER);
+                            let q_col = if q.action == "LONG" { GREEN } else if q.action == "SHORT" { RED } else { TEXT_MUTED };
+                            metric_inline(ui, "QUANT", &format!("{} ({:+.2})", q.action, q.score), q_col);
+                        });
+                    });
+
+                ui.add_space(6.0);
+                // --- BOTTOM LEDGER TABS ---
+                ui.horizontal(|ui| {
+                    if ui
+                        .selectable_label(
+                            self.bottom_tab == BottomTab::ClosedTrades,
+                            format!("Win/Loss Trades ({})", snap.recent_closed_trades.len()),
+                        )
+                        .clicked()
+                    {
+                        self.bottom_tab = BottomTab::ClosedTrades;
+                    }
+                    if ui
+                        .selectable_label(
+                            self.bottom_tab == BottomTab::Executions,
+                            format!("Executions ({})", snap.recent_executions.len()),
+                        )
+                        .clicked()
+                    {
+                        self.bottom_tab = BottomTab::Executions;
+                    }
+                    if ui
+                        .selectable_label(self.bottom_tab == BottomTab::LiveTape, "Live Tape")
+                        .clicked()
+                    {
+                        self.bottom_tab = BottomTab::LiveTape;
+                    }
+                    if ui
+                        .selectable_label(self.bottom_tab == BottomTab::BotLog, "Bot Log")
+                        .clicked()
+                    {
+                        self.bottom_tab = BottomTab::BotLog;
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("↻ Reset Paper $12").clicked() {
+                            self.reset_paper_amt = format!("{:.2}", snap.config.starting_bankroll_usd);
+                            self.show_reset_paper = true;
+                        }
+                        if ui.small_button("⬇ Export CSV").clicked() {
+                            let csv = self.engine.ledger.export_csv(snap.config.mode.as_str());
+                            let out_path = self.data_dir.join(format!("kalshi_trades_{}.csv", snap.config.mode.as_str().to_lowercase()));
+                            if fs::write(&out_path, csv).is_ok() {
+                                self.engine.set_toast(format!("Exported CSV to {}", out_path.display()), false);
+                            }
+                        }
+                    });
+                });
+
+                egui::Frame::new()
+                    .fill(BG_PANEL)
+                    .corner_radius(CornerRadius::same(6))
+                    .stroke(Stroke::new(1.0_f32, BORDER))
+                    .inner_margin(egui::Margin::same(6))
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("bottom_ledger_scroll")
+                            .show(ui, |ui| match self.bottom_tab {
+                                BottomTab::ClosedTrades => {
+                                    if snap.recent_closed_trades.is_empty() {
+                                        ui.label(RichText::new("No closed trades yet. Click Start Bot or run a quick paper scalp!").small().color(TEXT_MUTED));
+                                    } else {
+                                        egui::Grid::new("closed_trades_grid")
+                                            .striped(true)
+                                            .spacing([12.0, 4.0])
+                                            .show(ui, |ui| {
+                                                for h in ["Result", "Perp", "Side", "Qty", "Entry → Exit", "Move", "Hold", "Fees", "Net P&L", "Exit Reason"] {
+                                                    ui.label(RichText::new(h).small().strong().color(TEXT_MUTED));
+                                                }
+                                                ui.end_row();
+                                                for t in &snap.recent_closed_trades {
+                                                    let rc = match t.result.as_str() {
+                                                        "WIN" => GREEN,
+                                                        "LOSS" => RED,
+                                                        _ => AMBER,
+                                                    };
+                                                    ui.label(RichText::new(&t.result).small().strong().monospace().color(rc));
+                                                    ui.label(RichText::new(&t.ticker).small().monospace());
+                                                    ui.label(RichText::new(&t.side).small().monospace().color(if t.side == "LONG" { GREEN } else { RED }));
+                                                    ui.label(RichText::new(format!("{:.2}", t.qty)).small().monospace());
+                                                    ui.label(RichText::new(format!("${:.4} → ${:.4}", t.entry_price, t.exit_price)).small().monospace());
+                                                    ui.label(RichText::new(format!("{:+.1}bps", t.move_bps)).small().monospace().color(if t.move_bps >= 0.0 { GREEN } else { RED }));
+                                                    ui.label(RichText::new(format!("{:.0}s", t.hold_seconds)).small().monospace());
+                                                    ui.label(RichText::new(format!("${:.4}", t.total_fees_usd)).small().monospace().color(TEXT_MUTED));
+                                                    ui.label(RichText::new(format!("${:+.4}", t.net_pnl_usd)).small().strong().monospace().color(rc));
+                                                    ui.label(RichText::new(&t.exit_reason).small().color(TEXT_MUTED));
+                                                    ui.end_row();
+                                                }
+                                            });
+                                    }
+                                }
+                                BottomTab::Executions => {
+                                    egui::Grid::new("execs_grid").striped(true).spacing([10.0, 4.0]).show(ui, |ui| {
+                                        for h in ["Time", "Mode", "Action", "Perp", "Side", "Style", "Qty", "Price", "Fee", "Reason"] {
+                                            ui.label(RichText::new(h).small().strong().color(TEXT_MUTED));
+                                        }
+                                        ui.end_row();
+                                        for e in &snap.recent_executions {
+                                            ui.label(RichText::new(e.timestamp.format("%H:%M:%S").to_string()).small().monospace());
+                                            ui.label(RichText::new(&e.mode).small().monospace());
+                                            ui.label(RichText::new(&e.action).small().monospace());
+                                            ui.label(RichText::new(&e.ticker).small().monospace());
+                                            ui.label(RichText::new(&e.side).small().monospace().color(if e.side == "LONG" { GREEN } else { RED }));
+                                            ui.label(RichText::new(&e.style).small().monospace());
+                                            ui.label(RichText::new(format!("{:.2}", e.qty)).small().monospace());
+                                            ui.label(RichText::new(format!("${:.4}", e.price)).small().monospace());
+                                            ui.label(RichText::new(format!("${:.4}", e.fee_usd)).small().monospace());
+                                            ui.label(RichText::new(&e.trigger_reason).small().color(TEXT_MUTED));
+                                            ui.end_row();
+                                        }
+                                    });
+                                }
+                                BottomTab::LiveTape => {
+                                    egui::Grid::new("tape_grid").striped(true).spacing([14.0, 4.0]).show(ui, |ui| {
+                                        for h in ["Time", "Taker Side", "Price", "Qty"] {
+                                            ui.label(RichText::new(h).small().strong().color(TEXT_MUTED));
+                                        }
+                                        ui.end_row();
+                                        for tr in snap.recent_trades.iter().take(25) {
+                                            let is_buy = tr.taker_side.eq_ignore_ascii_case("bid");
+                                            ui.label(RichText::new(&tr.created_time).small().monospace().color(TEXT_MUTED));
+                                            ui.label(RichText::new(if is_buy { "BUY (BID)" } else { "SELL (ASK)" }).small().strong().monospace().color(if is_buy { GREEN } else { RED }));
+                                            ui.label(RichText::new(format!("${}", tr.price)).small().monospace());
+                                            ui.label(RichText::new(&tr.count).small().monospace());
+                                            ui.end_row();
+                                        }
+                                    });
+                                }
+                                BottomTab::BotLog => {
+                                    for l in snap.logs.iter().take(100) {
+                                        let col = match l.level.as_str() {
+                                            "ERROR" => RED,
+                                            "WARN" => AMBER,
+                                            "TRADE" => GREEN,
+                                            "AI" => PURPLE,
+                                            _ => TEXT_MUTED,
+                                        };
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "[{}] [{}] {}",
+                                                l.ts.format("%H:%M:%S"),
+                                                l.level,
+                                                l.message
+                                            ))
+                                            .small()
+                                            .monospace()
+                                            .color(col),
+                                        );
+                                    }
+                                }
+                            });
+                    });
+            });
+    }
+
+    fn render_settings_window(&mut self, ctx: &egui::Context, snap: &AppSnapshot) {
+        let mut open = self.show_settings;
+        let mut close_requested = false;
+        egui::Window::new("⚙ Kalshi Perps & Local Ollama Settings")
+            .open(&mut open)
+            .resizable(true)
+            .default_width(540.0)
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().max_height(520.0).show(ui, |ui| {
+                    ui.heading("1. Kalshi Perps API (/trade-api/v2/margin/*)");
+                    ui.horizontal(|ui| {
+                        ui.label("Execution Mode:");
+                        for m in [TradingMode::Paper, TradingMode::Demo, TradingMode::Live] {
+                            ui.selectable_value(&mut self.settings_draft.mode, m, m.as_str());
+                        }
+                    });
+                    if self.settings_draft.mode == TradingMode::Live {
+                        ui.label(
+                            RichText::new("⚠ LIVE MODE uses real money on Kalshi Perps! Double-check risk limits below.")
+                                .small()
+                                .color(RED),
+                        );
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label("API Key ID:");
+                        ui.text_edit_singleline(&mut self.settings_draft.kalshi_api_key_id);
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Private Key Path (.pem):");
+                        ui.text_edit_singleline(&mut self.settings_draft.kalshi_private_key_path);
+                    });
+                    ui.label(RichText::new("Or paste PEM Private Key inline (Ed25519 or RSA):").small().color(TEXT_MUTED));
+                    ui.add(
+                        egui::TextEdit::multiline(&mut self.settings_draft.kalshi_private_key_pem)
+                            .desired_rows(3)
+                            .desired_width(f32::INFINITY),
+                    );
+                    ui.horizontal(|ui| {
+                        if ui.button("Test Kalshi Perps API").clicked() {
+                            let mut save_cfg = self.settings_draft.clone();
+                            save_cfg.active_ticker = snap.config.active_ticker.clone();
+                            let _ = self.engine.cfg_store.save(&save_cfg);
+                            self.engine.reload_clients();
+                            let eng = self.engine.clone();
+                            self.kalshi_test_status = "Testing /margin/balance...".into();
+                            self.rt.spawn(async move {
+                                match eng.sync_margin_account().await {
+                                    Ok(bal) => eng.set_toast(format!("Kalshi Auth OK! Settled: ${}", bal.settled_funds), false),
+                                    Err(e) => eng.set_toast(format!("Kalshi Auth Error: {}", e), true),
+                                }
+                            });
+                        }
+                        if snap.kalshi_auth_ok {
+                            ui.label(RichText::new(format!("✓ Key loaded ({})", snap.kalshi_key_algo)).small().color(GREEN));
+                        }
+                    });
+
+                    ui.separator();
+                    ui.heading("2. Local Ollama AI");
+                    ui.horizontal(|ui| {
+                        ui.label("Ollama URL:");
+                        ui.text_edit_singleline(&mut self.settings_draft.ollama_url);
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Model:");
+                        ui.text_edit_singleline(&mut self.settings_draft.ollama_model);
+                        if ui.button("Test Ollama").clicked() {
+                            let mut save_cfg = self.settings_draft.clone();
+                            save_cfg.active_ticker = snap.config.active_ticker.clone();
+                            let _ = self.engine.cfg_store.save(&save_cfg);
+                            self.engine.reload_clients();
+                            let eng = self.engine.clone();
+                            self.rt.spawn(async move {
+                                match eng.check_ollama().await {
+                                    Ok(m) => eng.set_toast(format!("Ollama connected ({} models)", m.len()), false),
+                                    Err(e) => eng.set_toast(format!("Ollama error: {}", e), true),
+                                }
+                            });
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Timeout (sec):");
+                        ui.add(egui::DragValue::new(&mut self.settings_draft.ollama_timeout_sec).range(5..=120));
+                        ui.label("Call Interval (sec):");
+                        ui.add(egui::DragValue::new(&mut self.settings_draft.ai_call_interval_sec).range(2..=60));
+                        ui.label("Min Conf:");
+                        ui.add(egui::DragValue::new(&mut self.settings_draft.min_ai_confidence).speed(0.01).range(0.1..=0.99));
+                    });
+
+                    ui.separator();
+                    ui.heading("3. $12 Micro-Bankroll Risk & Scalping Targets");
+                    egui::Grid::new("settings_risk_grid").spacing([12.0, 6.0]).show(ui, |ui| {
+                        ui.label("Starting Bankroll ($):");
+                        ui.add(egui::DragValue::new(&mut self.settings_draft.starting_bankroll_usd).speed(0.5).range(1.0..=100000.0));
+                        ui.label("Max Margin/Trade ($):");
+                        ui.add(egui::DragValue::new(&mut self.settings_draft.max_margin_per_trade_usd).speed(0.25).range(0.5..=50000.0));
+                        ui.end_row();
+
+                        ui.label("Max Total Margin ($):");
+                        ui.add(egui::DragValue::new(&mut self.settings_draft.max_total_margin_usd).speed(0.5).range(0.5..=50000.0));
+                        ui.label("Max Leverage (x):");
+                        ui.add(egui::DragValue::new(&mut self.settings_draft.max_leverage).speed(0.1).range(1.0..=20.0));
+                        ui.end_row();
+
+                        ui.label("Max Daily Loss ($):");
+                        ui.add(egui::DragValue::new(&mut self.settings_draft.max_daily_loss_usd).speed(0.25).range(0.5..=10000.0));
+                        ui.label("Max Consec Losses:");
+                        ui.add(egui::DragValue::new(&mut self.settings_draft.max_consecutive_losses).range(0..=50));
+                        ui.end_row();
+
+                        ui.label("Take Profit (bps):");
+                        ui.add(egui::DragValue::new(&mut self.settings_draft.take_profit_bps).speed(1.0).range(2.0..=500.0));
+                        ui.label("Stop Loss (bps):");
+                        ui.add(egui::DragValue::new(&mut self.settings_draft.stop_loss_bps).speed(1.0).range(2.0..=500.0));
+                        ui.end_row();
+
+                        ui.label("Trailing Stop (bps):");
+                        ui.add(egui::DragValue::new(&mut self.settings_draft.trailing_stop_bps).speed(1.0).range(0.0..=300.0));
+                        ui.label("Max Hold (sec):");
+                        ui.add(egui::DragValue::new(&mut self.settings_draft.max_hold_seconds).range(5..=3600));
+                        ui.end_row();
+
+                        ui.label("Poll Loop (ms):");
+                        ui.add(egui::DragValue::new(&mut self.settings_draft.poll_interval_ms).speed(25).range(200..=5000));
+                        ui.label("Cooldown (sec):");
+                        ui.add(egui::DragValue::new(&mut self.settings_draft.cooldown_seconds).range(1..=120));
+                        ui.end_row();
+
+                        ui.label("Signal Thresh:");
+                        ui.add(egui::DragValue::new(&mut self.settings_draft.signal_threshold).speed(0.01).range(0.05..=0.80));
+                        ui.label("Max Spread (bps):");
+                        ui.add(egui::DragValue::new(&mut self.settings_draft.max_spread_bps).speed(1.0).range(1.0..=200.0));
+                        ui.end_row();
+                    });
+                    ui.checkbox(&mut self.settings_draft.prefer_maker_orders, "Prefer Maker Post-Only Orders (unchecked = instant Taker IOC fills)");
+
+                    ui.separator();
+                    ui.heading("4. GitHub Auto-Updater");
+                    ui.horizontal(|ui| {
+                        if ui.button("Check GitHub Updates").clicked() {
+                            let eng = self.engine.clone();
+                            self.rt.spawn(async move {
+                                match eng.check_updates().await {
+                                    Ok(info) => {
+                                        if info.update_available {
+                                            eng.set_toast(format!("Update v{} available!", info.latest_version), false);
+                                        } else {
+                                            eng.set_toast(format!("Up to date (v{})", info.current_version), false);
+                                        }
+                                    }
+                                    Err(e) => eng.set_toast(format!("Update check failed: {}", e), true),
+                                }
+                            });
+                        }
+                        if let Some(ref u) = snap.update_info {
+                            ui.label(
+                                RichText::new(if u.update_available {
+                                    format!("New release: v{} → v{}", u.current_version, u.latest_version)
+                                } else {
+                                    format!("Up to date (v{})", u.current_version)
+                                })
+                                .small()
+                                .color(if u.update_available { GREEN } else { TEXT_MUTED }),
+                            );
+                        }
+                    });
+                });
+
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(egui::Button::new(RichText::new("Save & Apply").strong().color(Color32::BLACK)).fill(GREEN))
+                        .clicked()
+                    {
+                        self.settings_draft.active_ticker = snap.config.active_ticker.clone();
+                        match self.engine.cfg_store.save(&self.settings_draft) {
+                            Ok(_) => {
+                                self.engine.reload_clients();
+                                self.engine.set_toast("Settings saved & applied!", false);
+                                close_requested = true;
+                            }
+                            Err(e) => self.engine.set_toast(format!("Save error: {}", e), true),
+                        }
+                    }
+                    if ui.button("Cancel").clicked() {
+                        close_requested = true;
+                    }
+                });
+            });
+        self.show_settings = open && !close_requested;
+    }
+
+    fn render_kill_confirm(&mut self, ctx: &egui::Context) {
+        egui::Window::new("⚡ EMERGENCY KILL SWITCH")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.label("Stop automated trading and cancel ALL resting Kalshi /margin/orders?");
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Cancel Orders + FLATTEN ALL").strong().color(Color32::WHITE),
+                            )
+                            .fill(RED),
+                        )
+                        .clicked()
+                    {
+                        let eng = self.engine.clone();
+                        self.rt.spawn(async move {
+                            let _ = eng.emergency_kill_switch(true).await;
+                        });
+                        self.show_kill_confirm = false;
+                    }
+                    if ui.button("Cancel Orders Only").clicked() {
+                        let eng = self.engine.clone();
+                        self.rt.spawn(async move {
+                            let _ = eng.emergency_kill_switch(false).await;
+                        });
+                        self.show_kill_confirm = false;
+                    }
+                    if ui.button("Dismiss").clicked() {
+                        self.show_kill_confirm = false;
+                    }
+                });
+            });
+    }
+
+    fn render_live_start_confirm(&mut self, ctx: &egui::Context, snap: &AppSnapshot) {
+        egui::Window::new("⚠ Confirm LIVE Real-Money Perps Trading")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.label(format!(
+                    "Start LIVE automated scalping on {} (Max Margin/Trade: ${:.2}, Max Hold: {}s)?",
+                    snap.config.active_ticker,
+                    snap.config.max_margin_per_trade_usd,
+                    snap.config.max_hold_seconds
+                ));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(egui::Button::new(RichText::new("Start LIVE Bot").strong().color(Color32::WHITE)).fill(RED))
+                        .clicked()
+                    {
+                        if let Err(e) = self.engine.start_bot() {
+                            self.engine.set_toast(e.to_string(), true);
+                        }
+                        self.show_live_start_confirm = false;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.show_live_start_confirm = false;
+                    }
+                });
+            });
+    }
+
+    fn render_reset_paper_modal(&mut self, ctx: &egui::Context) {
+        egui::Window::new("Reset Paper Margin Ledger")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Starting Bankroll ($ USD):");
+                    ui.text_edit_singleline(&mut self.reset_paper_amt);
+                });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Reset Paper Ledger").clicked() {
+                        let amt = self.reset_paper_amt.trim().parse::<f64>().unwrap_or(12.0);
+                        let _ = self.engine.ledger.reset_paper(amt);
+                        self.engine.publish_snapshot();
+                        self.engine.set_toast(format!("Paper ledger reset to ${:.2}", amt), false);
+                        self.show_reset_paper = false;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.show_reset_paper = false;
+                    }
+                });
+            });
+    }
+}
+
+fn apply_terminal_theme(ctx: &egui::Context) {
+    let mut visuals = egui::Visuals::dark();
+    visuals.window_fill = BG_PANEL;
+    visuals.panel_fill = BG_PANEL;
+    visuals.extreme_bg_color = BG_CANVAS;
+    visuals.widgets.noninteractive.bg_fill = BG_CARD;
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRI);
+    visuals.widgets.inactive.bg_fill = BG_CARD;
+    visuals.widgets.hovered.bg_fill = Color32::from_rgb(32, 44, 66);
+    visuals.widgets.active.bg_fill = Color32::from_rgb(42, 58, 86);
+    ctx.set_visuals(visuals);
+}
+
+fn pill(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32) {
+    egui::Frame::new()
+        .fill(bg)
+        .corner_radius(CornerRadius::same(4))
+        .stroke(Stroke::new(1.0_f32, BORDER))
+        .inner_margin(egui::Margin::symmetric(6, 2))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).small().strong().monospace().color(fg));
+        });
+}
+
+fn kpi_card(ui: &mut egui::Ui, label: &str, val: &str, val_col: Color32, sub: &str) {
+    egui::Frame::new()
+        .fill(BG_PANEL)
+        .corner_radius(CornerRadius::same(6))
+        .stroke(Stroke::new(1.0_f32, BORDER))
+        .inner_margin(egui::Margin::symmetric(8, 6))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new(label).font(FontId::proportional(10.0)).color(TEXT_MUTED));
+            ui.label(RichText::new(val).strong().size(16.0).monospace().color(val_col));
+            ui.label(RichText::new(sub).font(FontId::proportional(10.5)).monospace().color(TEXT_MUTED));
+        });
+}
+
+fn metric_inline(ui: &mut egui::Ui, k: &str, v: &str, col: Color32) {
+    ui.label(RichText::new(format!("{}:", k)).small().color(TEXT_MUTED));
+    ui.label(RichText::new(v).small().strong().monospace().color(col));
+    ui.add_space(6.0);
+}
+
+fn ob_row(ui: &mut egui::Ui, price: f64, qty: f64, max_q: f64, col: Color32) {
+    let frac = (qty / max_q).clamp(0.02, 1.0) as f32;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 17.0), egui::Sense::hover());
+    let bar_w = rect.width() * frac;
+    let bar_rect = egui::Rect::from_min_size(
+        egui::pos2(rect.max.x - bar_w, rect.min.y),
+        Vec2::new(bar_w, rect.height()),
+    );
+    let fill = Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 34);
+    ui.painter().rect_filled(bar_rect, 2.0, fill);
+    ui.painter().text(
+        egui::pos2(rect.min.x + 4.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        format!("${:.4}", price),
+        FontId::monospace(11.5),
+        col,
+    );
+    ui.painter().text(
+        egui::pos2(rect.max.x - 4.0, rect.center().y),
+        egui::Align2::RIGHT_CENTER,
+        format!("{:.2}", qty),
+        FontId::monospace(11.5),
+        TEXT_PRI,
+    );
+}
+
+fn fmt_mmss(sec: f64) -> String {
+    let s = sec.ceil().max(0.0) as u64;
+    format!("{:02}:{:02}", s / 60, s % 60)
+}

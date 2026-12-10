@@ -1,0 +1,353 @@
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum TradingMode {
+    Paper,
+    Demo,
+    Live,
+}
+
+impl Default for TradingMode {
+    fn default() -> Self {
+        Self::Paper
+    }
+}
+
+impl TradingMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Paper => "PAPER",
+            Self::Demo => "DEMO",
+            Self::Live => "LIVE",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StrategyMode {
+    #[serde(rename = "HYBRID_AI")]
+    HybridAI,
+    #[serde(rename = "QUANT_ONLY")]
+    QuantOnly,
+    #[serde(rename = "AI_AUTONOMOUS")]
+    AIAutonomous,
+}
+
+impl Default for StrategyMode {
+    fn default() -> Self {
+        Self::HybridAI
+    }
+}
+
+impl StrategyMode {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::HybridAI => "Hybrid (Instant AI Bias)",
+            Self::QuantOnly => "Quant Only (0ms AI)",
+            Self::AIAutonomous => "AI Autonomous",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub mode: TradingMode,
+    pub kalshi_api_key_id: String,
+    pub kalshi_private_key_path: String,
+    pub kalshi_private_key_pem: String,
+    pub kalshi_prod_base_url: String,
+    pub kalshi_demo_base_url: String,
+    pub use_subaccount: i32,
+
+    // Local Ollama AI settings
+    pub ollama_url: String,
+    pub ollama_model: String,
+    pub ollama_timeout_sec: u64,
+    pub ollama_temperature: f64,
+    pub ai_call_interval_sec: u64,
+    pub min_ai_confidence: f64,
+
+    // Active Kalshi Perp Instrument
+    pub active_ticker: String,
+    pub poll_interval_ms: u64,
+
+    // Perps Scalping Strategy Parameters (bps)
+    pub strategy_mode: StrategyMode,
+    pub signal_threshold: f64,
+    pub prefer_maker_orders: bool,
+    pub maker_order_ttl_sec: u64,
+    pub take_profit_bps: f64,
+    pub stop_loss_bps: f64,
+    pub trailing_stop_bps: f64,
+    pub max_hold_seconds: u64,
+    pub min_net_edge_bps: f64,
+    pub max_spread_bps: f64,
+    pub cooldown_seconds: u64,
+    pub default_maker_fee_bps: f64,
+    pub default_taker_fee_bps: f64,
+
+    // $12 Micro-Bankroll Margin Risk Guardrails
+    pub starting_bankroll_usd: f64,
+    pub max_margin_per_trade_usd: f64,
+    pub max_total_margin_usd: f64,
+    pub max_leverage: f64,
+    pub max_daily_loss_usd: f64,
+    pub max_consecutive_losses: usize,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            mode: TradingMode::Paper,
+            kalshi_api_key_id: String::new(),
+            kalshi_private_key_path: String::new(),
+            kalshi_private_key_pem: String::new(),
+            kalshi_prod_base_url: "https://external-api.kalshi.com/trade-api/v2".to_string(),
+            kalshi_demo_base_url: "https://external-api.demo.kalshi.co/trade-api/v2".to_string(),
+            use_subaccount: 0,
+
+            ollama_url: "http://127.0.0.1:11434".to_string(),
+            ollama_model: "llama3.2".to_string(),
+            ollama_timeout_sec: 45,
+            ollama_temperature: 0.1,
+            ai_call_interval_sec: 5,
+            min_ai_confidence: 0.52,
+
+            active_ticker: "KXBTCPERP".to_string(),
+            poll_interval_ms: 350,
+
+            strategy_mode: StrategyMode::HybridAI,
+            signal_threshold: 0.14,
+            prefer_maker_orders: false,
+            maker_order_ttl_sec: 6,
+            take_profit_bps: 25.0,
+            stop_loss_bps: 18.0,
+            trailing_stop_bps: 10.0,
+            max_hold_seconds: 60,
+            min_net_edge_bps: 0.0,
+            max_spread_bps: 15.0,
+            cooldown_seconds: 3,
+            default_maker_fee_bps: 2.0,
+            default_taker_fee_bps: 12.0,
+
+            starting_bankroll_usd: 12.0,
+            max_margin_per_trade_usd: 4.0,
+            max_total_margin_usd: 8.0,
+            max_leverage: 3.0,
+            max_daily_loss_usd: 3.0,
+            max_consecutive_losses: 3,
+        }
+    }
+}
+
+impl Config {
+    pub fn sanitize(&mut self) {
+        if self.kalshi_prod_base_url.trim().is_empty() {
+            self.kalshi_prod_base_url = "https://external-api.kalshi.com/trade-api/v2".to_string();
+        }
+        if self.kalshi_demo_base_url.trim().is_empty() {
+            self.kalshi_demo_base_url =
+                "https://external-api.demo.kalshi.co/trade-api/v2".to_string();
+        }
+        if self.ollama_url.trim().is_empty() {
+            self.ollama_url = "http://127.0.0.1:11434".to_string();
+        }
+        if self.ollama_timeout_sec < 5 {
+            self.ollama_timeout_sec = 45;
+        }
+        if self.ai_call_interval_sec < 2 {
+            self.ai_call_interval_sec = 2;
+        }
+        if self.poll_interval_ms < 200 {
+            self.poll_interval_ms = 200;
+        }
+        self.active_ticker = self.active_ticker.trim().to_uppercase();
+        if self.active_ticker.is_empty() || !self.active_ticker.contains("PERP") {
+            self.active_ticker = "KXBTCPERP".to_string();
+        }
+        if self.starting_bankroll_usd <= 0.0 {
+            self.starting_bankroll_usd = 12.0;
+        }
+        if self.max_margin_per_trade_usd <= 0.0 {
+            self.max_margin_per_trade_usd = 4.0;
+        }
+        if self.max_total_margin_usd <= 0.0 {
+            self.max_total_margin_usd = 8.0;
+        }
+        self.max_leverage = self.max_leverage.clamp(1.0, 20.0);
+        if self.max_daily_loss_usd <= 0.0 {
+            self.max_daily_loss_usd = 3.0;
+        }
+        if self.take_profit_bps < 2.0 {
+            self.take_profit_bps = 25.0;
+        }
+        if self.stop_loss_bps < 2.0 {
+            self.stop_loss_bps = 18.0;
+        }
+        if self.trailing_stop_bps < 0.0 {
+            self.trailing_stop_bps = 0.0;
+        }
+        if self.max_spread_bps < 1.0 {
+            self.max_spread_bps = 15.0;
+        }
+        if self.cooldown_seconds < 1 {
+            self.cooldown_seconds = 1;
+        }
+        if self.max_hold_seconds < 5 {
+            self.max_hold_seconds = 15;
+        }
+        if self.default_maker_fee_bps < 0.0 {
+            self.default_maker_fee_bps = 2.0;
+        }
+        if self.default_taker_fee_bps <= 0.0 {
+            self.default_taker_fee_bps = 12.0;
+        }
+        if !(0.1..=1.0).contains(&self.min_ai_confidence) {
+            self.min_ai_confidence = 0.52;
+        }
+        if !(0.05..=0.80).contains(&self.signal_threshold) {
+            self.signal_threshold = 0.14;
+        }
+        if self.maker_order_ttl_sec < 2 {
+            self.maker_order_ttl_sec = 6;
+        }
+    }
+
+    pub fn effective_base_url(&self) -> &str {
+        match self.mode {
+            TradingMode::Demo => &self.kalshi_demo_base_url,
+            TradingMode::Paper | TradingMode::Live => &self.kalshi_prod_base_url,
+        }
+    }
+
+    pub fn resolve_private_key_pem(&self) -> Result<String> {
+        let inline = self.kalshi_private_key_pem.trim();
+        if !inline.is_empty() {
+            return Ok(inline.to_string());
+        }
+        let path = self.kalshi_private_key_path.trim();
+        if !path.is_empty() {
+            return Ok(fs::read_to_string(path)?);
+        }
+        anyhow::bail!("no Kalshi private key configured")
+    }
+
+    pub fn apply_speed_preset(&mut self, preset: SpeedPreset) {
+        match preset {
+            SpeedPreset::Turbo => {
+                self.poll_interval_ms = 200;
+                self.ai_call_interval_sec = 4;
+                self.cooldown_seconds = 2;
+                self.signal_threshold = 0.10;
+                self.prefer_maker_orders = false;
+                self.take_profit_bps = 18.0;
+                self.stop_loss_bps = 14.0;
+                self.trailing_stop_bps = 8.0;
+                self.max_hold_seconds = 30;
+                self.min_net_edge_bps = 0.0;
+            }
+            SpeedPreset::Fast => {
+                self.poll_interval_ms = 350;
+                self.ai_call_interval_sec = 5;
+                self.cooldown_seconds = 3;
+                self.signal_threshold = 0.14;
+                self.prefer_maker_orders = false;
+                self.take_profit_bps = 25.0;
+                self.stop_loss_bps = 18.0;
+                self.trailing_stop_bps = 10.0;
+                self.max_hold_seconds = 60;
+                self.min_net_edge_bps = 0.0;
+            }
+            SpeedPreset::Balanced => {
+                self.poll_interval_ms = 750;
+                self.ai_call_interval_sec = 8;
+                self.cooldown_seconds = 5;
+                self.signal_threshold = 0.22;
+                self.prefer_maker_orders = true;
+                self.take_profit_bps = 35.0;
+                self.stop_loss_bps = 22.0;
+                self.trailing_stop_bps = 15.0;
+                self.max_hold_seconds = 180;
+                self.min_net_edge_bps = 6.0;
+            }
+        }
+        self.sanitize();
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpeedPreset {
+    Turbo,
+    Fast,
+    Balanced,
+}
+
+#[derive(Clone)]
+pub struct ConfigStore {
+    path: PathBuf,
+    inner: Arc<RwLock<Config>>,
+}
+
+impl ConfigStore {
+    pub fn load_or_create(data_dir: &Path) -> Result<Self> {
+        fs::create_dir_all(data_dir)?;
+        let path = data_dir.join("config.json");
+        let mut cfg = Config::default();
+        if let Ok(bytes) = fs::read(&path) {
+            if let Ok(parsed) = serde_json::from_slice::<Config>(&bytes) {
+                cfg = parsed;
+            }
+        }
+        cfg.sanitize();
+        let store = Self {
+            path,
+            inner: Arc::new(RwLock::new(cfg.clone())),
+        };
+        let _ = store.save(&cfg);
+        Ok(store)
+    }
+
+    pub fn get(&self) -> Config {
+        self.inner.read().unwrap().clone()
+    }
+
+    pub fn save(&self, updated: &Config) -> Result<()> {
+        let mut cp = updated.clone();
+        cp.sanitize();
+        {
+            let mut guard = self.inner.write().unwrap();
+            *guard = cp.clone();
+        }
+        let data = serde_json::to_vec_pretty(&cp)?;
+        let tmp = self.path.with_extension("json.tmp");
+        fs::write(&tmp, data)?;
+        fs::rename(&tmp, &self.path)?;
+        Ok(())
+    }
+
+    pub fn update<F: FnOnce(&mut Config)>(&self, f: F) -> Result<Config> {
+        let mut cfg = self.get();
+        f(&mut cfg);
+        self.save(&cfg)?;
+        Ok(cfg)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migrates_legacy_non_perp_ticker() {
+        let mut cfg = Config::default();
+        cfg.active_ticker = "KXBTC15M-26DEC101230-30".to_string();
+        cfg.sanitize();
+        assert_eq!(cfg.active_ticker, "KXBTCPERP");
+    }
+}
