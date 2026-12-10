@@ -241,11 +241,11 @@ impl Config {
     pub fn apply_speed_preset(&mut self, preset: SpeedPreset) {
         match preset {
             SpeedPreset::Turbo => {
-                // Fast Taker IOC (24 bps RT fee) -> TP 42 bps (+18 bps net), selective 0.24 trigger
+                // Fast Taker IOC (24 bps RT fee) -> TP 42 bps (+18 bps net), 0.18 breakout trigger
                 self.poll_interval_ms = 250;
                 self.ai_call_interval_sec = 5;
                 self.cooldown_seconds = 5;
-                self.signal_threshold = 0.24;
+                self.signal_threshold = 0.18;
                 self.prefer_maker_orders = false;
                 self.take_profit_bps = 42.0;
                 self.stop_loss_bps = 28.0;
@@ -258,7 +258,7 @@ impl Config {
                 self.poll_interval_ms = 300;
                 self.ai_call_interval_sec = 6;
                 self.cooldown_seconds = 6;
-                self.signal_threshold = 0.26;
+                self.signal_threshold = 0.20;
                 self.prefer_maker_orders = true;
                 self.maker_order_ttl_sec = 8;
                 self.take_profit_bps = 32.0;

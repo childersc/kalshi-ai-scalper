@@ -272,16 +272,21 @@ fn composite_score(
     basis_bps: f64,
     ref_momentum_bps: f64,
 ) -> f64 {
-    let ema_norm = (ema_diff_bps / 6.0).clamp(-1.0, 1.0);
-    let ref_mom_norm = (ref_momentum_bps / 5.0).clamp(-1.0, 1.0);
-    // Negative basis means Perp is cheap vs live oracle -> bullish convergence!
-    let basis_edge = (-basis_bps / 10.0).clamp(-1.0, 1.0);
+    let ema_norm = (ema_diff_bps / 5.0).clamp(-1.0, 1.0);
+    let ref_mom_norm = (ref_momentum_bps / 4.0).clamp(-1.0, 1.0);
+    // Only apply basis mean-reversion when Perp diverges meaningfully (> 3 bps) from oracle;
+    // small ±1-3 bps drift during a breakout should NOT fight strong OBI/EMA/oracle momentum!
+    let basis_edge = if basis_bps.abs() > 3.0 {
+        (-basis_bps / 10.0).clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
 
     0.26 * ref_mom_norm
-        + 0.24 * basis_edge
-        + 0.20 * ema_norm
-        + 0.16 * obi
-        + 0.14 * tape_delta
+        + 0.24 * ema_norm
+        + 0.22 * obi
+        + 0.16 * tape_delta
+        + 0.12 * basis_edge
 }
 
 fn compute_window_stats(ticks: &VecDeque<PriceTick>) -> (f64, f64, f64) {
@@ -290,8 +295,8 @@ fn compute_window_stats(ticks: &VecDeque<PriceTick>) -> (f64, f64, f64) {
         return (50.0, 0.0, 0.0);
     }
 
-    // RSI-14
-    let start = n.saturating_sub(15);
+    // RSI over ~40 ticks (~12-15 seconds at 300ms polling, instead of hyper-noisy 4-second RSI)
+    let start = n.saturating_sub(40);
     let mut gains = 0.0;
     let mut losses = 0.0;
     for i in (start + 1)..n {
@@ -310,8 +315,8 @@ fn compute_window_stats(ticks: &VecDeque<PriceTick>) -> (f64, f64, f64) {
         100.0 - (100.0 / (1.0 + gains / losses))
     };
 
-    // Bollinger Z-score & realized volatility bps (last 20 ticks)
-    let w_start = n.saturating_sub(20);
+    // Bollinger Z-score & realized volatility bps over last 50 ticks (~15-20 seconds)
+    let w_start = n.saturating_sub(50);
     let slice_len = (n - w_start) as f64;
     let mean: f64 = ticks.iter().skip(w_start).map(|t| t.mid).sum::<f64>() / slice_len;
     let var: f64 = ticks
@@ -396,10 +401,10 @@ pub fn evaluate_entry(
             ..Default::default()
         };
     }
-    if snap.tick_count < 10 {
+    if snap.tick_count < 8 {
         return QuantSignal {
             action: "HOLD".into(),
-            reason: format!("Warming up indicators ({}/10 ticks)...", snap.tick_count),
+            reason: format!("Warming up indicators ({}/8 ticks)...", snap.tick_count),
             ..Default::default()
         };
     }
@@ -419,7 +424,6 @@ pub fn evaluate_entry(
     } else {
         "TAKER"
     };
-    // Maker entry (2 bps) + Taker exit (12 bps) = 14 bps; Taker both ways = 24 bps
     let expected_rt_fee_bps = if cfg.prefer_maker_orders {
         maker_fee_bps + taker_fee_bps
     } else {
@@ -446,8 +450,7 @@ pub fn evaluate_entry(
         snap.ref_momentum_bps,
     );
 
-    // Volatility / dead-chop gate: don't pay fees into a flat market unless there is clear oracle basis lag
-    if snap.volatility_bps < 1.2 && snap.basis_bps.abs() < 3.0 {
+    if snap.volatility_bps < 0.8 && snap.basis_bps.abs() < 3.0 {
         return QuantSignal {
             action: "HOLD".into(),
             score,
@@ -462,25 +465,24 @@ pub fn evaluate_entry(
 
     let thresh = cfg.signal_threshold.clamp(0.05, 0.80);
 
-    // Count independent directional factors agreeing (prevents single-tick noise entries!)
-    let bull_factors = (snap.ref_momentum_bps > 0.8 || snap.basis_bps < -2.0) as u8
-        + (snap.ema_diff_bps > 0.5) as u8
-        + (snap.obi > 0.15) as u8
-        + (snap.tape_delta > 0.15) as u8;
-    let bear_factors = (snap.ref_momentum_bps < -0.8 || snap.basis_bps > 2.0) as u8
-        + (snap.ema_diff_bps < -0.5) as u8
-        + (snap.obi < -0.15) as u8
-        + (snap.tape_delta < -0.15) as u8;
+    let bull_factors = (snap.ref_momentum_bps > 0.4 || snap.basis_bps < -2.0) as u8
+        + (snap.ema_diff_bps > 0.3) as u8
+        + (snap.obi > 0.12) as u8
+        + (snap.tape_delta > 0.10) as u8;
+    let bear_factors = (snap.ref_momentum_bps < -0.4 || snap.basis_bps > 2.0) as u8
+        + (snap.ema_diff_bps < -0.3) as u8
+        + (snap.obi < -0.12) as u8
+        + (snap.tape_delta < -0.10) as u8;
 
     if score >= thresh {
-        // Anti-top-buying protection!
-        if snap.rsi14 > 70.0 || snap.z_score > 1.5 || snap.basis_bps > 5.0 {
+        // Block only true blow-off exhaustion tops (not normal breakout momentum!)
+        if snap.rsi14 > 84.0 || snap.z_score > 2.8 || snap.basis_bps > 10.0 {
             return QuantSignal {
                 action: "HOLD".into(),
                 score,
                 entry_style: style.into(),
                 reason: format!(
-                    "Blocked top-chase LONG (RSI {:.0}, Z {:+.1}, Basis {:+.1}bps)",
+                    "Blocked blow-off top LONG (RSI {:.0}, Z {:+.1}, Basis {:+.1}bps)",
                     snap.rsi14, snap.z_score, snap.basis_bps
                 ),
                 ..Default::default()
@@ -517,14 +519,13 @@ pub fn evaluate_entry(
     }
 
     if score <= -thresh {
-        // Anti-bottom-shorting protection!
-        if snap.rsi14 < 30.0 || snap.z_score < -1.5 || snap.basis_bps < -5.0 {
+        if snap.rsi14 < 16.0 || snap.z_score < -2.8 || snap.basis_bps < -10.0 {
             return QuantSignal {
                 action: "HOLD".into(),
                 score,
                 entry_style: style.into(),
                 reason: format!(
-                    "Blocked bottom-chase SHORT (RSI {:.0}, Z {:+.1}, Basis {:+.1}bps)",
+                    "Blocked capitulation bottom SHORT (RSI {:.0}, Z {:+.1}, Basis {:+.1}bps)",
                     snap.rsi14, snap.z_score, snap.basis_bps
                 ),
                 ..Default::default()
@@ -729,12 +730,12 @@ mod tests {
         assert!(sig.setup_triggered, "expected confirmed LONG, got: {}", sig.reason);
         assert_eq!(sig.action, "LONG");
 
-        // Now verify anti-top-buying protection blocks overbought LONG!
+        // Now verify anti-top-buying protection blocks blow-off exhaustion LONG!
         let mut overbought = last_snap.clone();
-        overbought.rsi14 = 78.0;
+        overbought.rsi14 = 88.0;
         let blocked = evaluate_entry(&cfg, &last_mkt, &overbought, 2.0, 12.0);
         assert!(!blocked.setup_triggered);
-        assert!(blocked.reason.contains("Blocked top-chase"));
+        assert!(blocked.reason.contains("Blocked blow-off top"));
 
         // Verify exact TP hit
         let tp_mult = 1.0 + cfg.take_profit_bps / 10_000.0;

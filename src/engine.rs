@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-pub const APP_VERSION: &str = "3.1.1";
+pub const APP_VERSION: &str = "3.1.2";
 
 #[derive(Debug, Clone)]
 pub struct LogEntry {
@@ -617,9 +617,9 @@ impl Engine {
 
     pub fn apply_speed_preset(&self, preset: SpeedPreset) {
         let name = match preset {
-            SpeedPreset::Turbo => "TURBO (200ms / 30s hold)",
-            SpeedPreset::Fast => "FAST (350ms / 60s hold)",
-            SpeedPreset::Balanced => "BALANCED (750ms / 3m hold)",
+            SpeedPreset::Turbo => "TURBO (Taker IOC, TP 42bps / 120s)",
+            SpeedPreset::Fast => "SNIPER (Maker 14bps RT, TP 32bps / 150s)",
+            SpeedPreset::Balanced => "SWING (Maker, TP 50bps / 240s)",
         };
         if let Ok(cfg) = self.cfg_store.update(|c| c.apply_speed_preset(preset)) {
             self.add_log(
