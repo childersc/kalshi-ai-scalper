@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Kalshi Perps AI Scalper v2.1.0 — Local Ollama + TradingView</title>
+  <title>Kalshi Perps AI Scalper v2.2.0 — Local Ollama + TradingView</title>
   <link rel="stylesheet" href="styles.css" />
   <script src="lightweight-charts.js"></script>
 </head>
@@ -14,7 +14,7 @@
       <div class="brand">
         <div class="brand-logo">K</div>
         <div>
-          <div class="brand-title">Kalshi Perps AI Scalper <span id="versionTag" class="version-pill mono">v2.1.0</span></div>
+          <div class="brand-title">Kalshi Perps AI Scalper <span id="versionTag" class="version-pill mono">v2.2.0</span></div>
           <div class="brand-sub">Local Ollama + Kalshi Margin API + TradingView Live Charts</div>
         </div>
       </div>
@@ -28,7 +28,7 @@
         </div>
         <div id="topCountdownPill" class="countdown-pill hidden mono">
           <span>⏱ CLOSE IN</span>
-          <strong id="topCountdownVal">03:00</strong>
+          <strong id="topCountdownVal">01:00</strong>
         </div>
       </div>
 
@@ -118,6 +118,13 @@
           <div class="panel-header">
             <h3>Live Position &amp; Close Timer</h3>
             <span id="posBadge" class="badge badge-idle">FLAT</span>
+          </div>
+          <div class="quick-series" style="padding:5px 10px 4px; border-bottom:1px solid var(--border); align-items:center;">
+            <span class="small muted">Hold Max:</span>
+            <button class="chip" id="hold15" onclick="setHoldTime(15)">15s</button>
+            <button class="chip" id="hold30" onclick="setHoldTime(30)">30s</button>
+            <button class="chip" id="hold60" onclick="setHoldTime(60)">60s</button>
+            <button class="chip" id="hold180" onclick="setHoldTime(180)">3m</button>
           </div>
           <div id="positionBox" class="position-box">
             <div class="empty-msg">No open Perps position.</div>
@@ -290,21 +297,27 @@
             <span id="ollamaBadge" class="badge badge-warn">CHECKING</span>
           </div>
 
+          <div class="quick-series" style="padding:6px 10px 3px;">
+            <span class="small muted">Speed:</span>
+            <button class="chip chip-accent" onclick="applySpeedPreset('turbo')" title="250ms loop, Taker IOC, 0.10 trigger, 30s hold">⚡ Turbo</button>
+            <button class="chip" onclick="applySpeedPreset('fast')" title="400ms loop, Taker IOC, 0.14 trigger, 60s hold">🚀 Fast</button>
+            <button class="chip" onclick="applySpeedPreset('balanced')" title="800ms loop, Maker-first, 0.20 trigger, 180s hold">⚖ Balanced</button>
+          </div>
           <div class="ai-quick-config">
             <select id="quickModelSelect" onchange="quickUpdateAI()" title="Local Ollama Model">
               <option value="">Detecting models...</option>
             </select>
             <select id="quickStrategySelect" onchange="quickUpdateAI()" title="Strategy Mode">
-              <option value="HYBRID_AI">Hybrid (Quant + AI)</option>
+              <option value="HYBRID_AI">Hybrid (Instant AI Bias)</option>
               <option value="AI_AUTONOMOUS">AI Autonomous</option>
-              <option value="QUANT_ONLY">Quant Only (Fast)</option>
+              <option value="QUANT_ONLY">Quant Only (0ms AI)</option>
             </select>
           </div>
           <div class="ai-quick-actions">
             <select id="quickSensitivity" onchange="quickUpdateAI()" title="Signal Sensitivity">
               <option value="0.10">Active Scalper (0.10)</option>
-              <option value="0.16" selected>Balanced (0.16)</option>
-              <option value="0.28">Conservative (0.28)</option>
+              <option value="0.14" selected>Fast Scalp (0.14)</option>
+              <option value="0.22">Conservative (0.22)</option>
             </select>
             <button class="btn btn-xs btn-primary" onclick="analyzeNow()">⚡ Ask Ollama Now</button>
             <button class="btn btn-xs btn-secondary" onclick="testOllama()" title="Refresh Ollama Models">↻</button>

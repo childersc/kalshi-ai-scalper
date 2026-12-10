@@ -92,25 +92,25 @@ func DefaultConfig(dataDir string) *Config {
 
 		OllamaURL:         "http://127.0.0.1:11434",
 		OllamaModel:       "llama3.2",
-		OllamaTimeoutSec:  25,
+		OllamaTimeoutSec:  20,
 		OllamaTemperature: 0.1,
-		AICallIntervalSec: 8,
-		MinAIConfidence:   0.55,
+		AICallIntervalSec: 5,
+		MinAIConfidence:   0.52,
 
 		ActiveTicker:   "KXBTCPERP",
-		PollIntervalMs: 1000,
+		PollIntervalMs: 400,
 
 		StrategyMode:       StrategyHybridAI,
-		SignalThreshold:    0.16,
-		PreferMakerOrders:  true,
-		MakerOrderTTLSec:   15,
-		TakeProfitBps:      35.0,
-		StopLossBps:        22.0,
-		TrailingStopBps:    15.0,
-		MaxHoldSeconds:     180,
-		MinNetEdgeBps:      6.0,
+		SignalThreshold:    0.14,
+		PreferMakerOrders:  false, // Instant taker IOC fills by default for fast scalping (toggle Maker in Settings/Preset)
+		MakerOrderTTLSec:   6,
+		TakeProfitBps:      25.0,
+		StopLossBps:        18.0,
+		TrailingStopBps:    10.0,
+		MaxHoldSeconds:     60,
+		MinNetEdgeBps:      0.0,
 		MaxSpreadBps:       15.0,
-		CooldownSeconds:    6,
+		CooldownSeconds:    3,
 		DefaultMakerFeeBps: 2.0,
 		DefaultTakerFeeBps: 12.0,
 
@@ -138,13 +138,13 @@ func (c *Config) Sanitize() {
 		c.OllamaURL = "http://127.0.0.1:11434"
 	}
 	if c.OllamaTimeoutSec < 3 {
-		c.OllamaTimeoutSec = 20
+		c.OllamaTimeoutSec = 15
 	}
 	if c.AICallIntervalSec < 2 {
-		c.AICallIntervalSec = 5
+		c.AICallIntervalSec = 2
 	}
-	if c.PollIntervalMs < 500 {
-		c.PollIntervalMs = 500
+	if c.PollIntervalMs < 250 {
+		c.PollIntervalMs = 250
 	}
 	if c.ActiveTicker == "" {
 		c.ActiveTicker = "KXBTCPERP"
@@ -168,13 +168,19 @@ func (c *Config) Sanitize() {
 		c.MaxDailyLossUSD = 3.0
 	}
 	if c.TakeProfitBps < 2 {
-		c.TakeProfitBps = 35.0
+		c.TakeProfitBps = 25.0
 	}
 	if c.StopLossBps < 2 {
-		c.StopLossBps = 22.0
+		c.StopLossBps = 18.0
 	}
 	if c.MaxSpreadBps < 1 {
 		c.MaxSpreadBps = 15.0
+	}
+	if c.CooldownSeconds < 1 {
+		c.CooldownSeconds = 1
+	}
+	if c.MaxHoldSeconds < 5 {
+		c.MaxHoldSeconds = 15
 	}
 	if c.DefaultMakerFeeBps < 0 {
 		c.DefaultMakerFeeBps = 2.0
@@ -183,13 +189,13 @@ func (c *Config) Sanitize() {
 		c.DefaultTakerFeeBps = 12.0
 	}
 	if c.MinAIConfidence < 0.1 || c.MinAIConfidence > 1.0 {
-		c.MinAIConfidence = 0.55
+		c.MinAIConfidence = 0.52
 	}
 	if c.SignalThreshold < 0.05 || c.SignalThreshold > 0.80 {
-		c.SignalThreshold = 0.16
+		c.SignalThreshold = 0.14
 	}
-	if c.MakerOrderTTLSec < 3 {
-		c.MakerOrderTTLSec = 15
+	if c.MakerOrderTTLSec < 2 {
+		c.MakerOrderTTLSec = 6
 	}
 	if c.Mode != ModePaper && c.Mode != ModeDemo && c.Mode != ModeLive {
 		c.Mode = ModePaper

@@ -258,6 +258,7 @@ function renderState(s) {
   renderLogs(s.logs || []);
   updateCharts(s);
   updateLiveCountdowns();
+  if (s.max_hold_seconds) highlightHoldChip(s.max_hold_seconds);
 }
 
 function setColoredMetric(id, val, fmt) {
@@ -367,7 +368,7 @@ function renderOllama(s) {
   if (s.strategy_mode) $('quickStrategySelect').value = s.strategy_mode;
   if (s.signal_threshold) {
     const th = Number(s.signal_threshold);
-    const closest = th <= 0.12 ? '0.10' : th >= 0.23 ? '0.28' : '0.16';
+    const closest = th <= 0.12 ? '0.10' : th >= 0.19 ? '0.22' : '0.14';
     $('quickSensitivity').value = closest;
   }
 
@@ -850,10 +851,70 @@ async function quickUpdateAI() {
   if (!currentConfig) currentConfig = await api('/api/config');
   currentConfig.ollama_model = $('quickModelSelect').value || currentConfig.ollama_model;
   currentConfig.strategy_mode = $('quickStrategySelect').value;
-  currentConfig.signal_threshold = parseFloat($('quickSensitivity').value) || 0.16;
+  currentConfig.signal_threshold = parseFloat($('quickSensitivity').value) || 0.14;
   try {
     await api('/api/config', { method: 'POST', body: JSON.stringify(currentConfig) });
     showToast(`Applied: ${currentConfig.strategy_mode} | ${currentConfig.ollama_model} | thresh ${currentConfig.signal_threshold}`);
+  } catch (e) { showToast(e.message, true); }
+}
+
+async function setHoldTime(sec) {
+  if (!currentConfig) currentConfig = await api('/api/config');
+  currentConfig.max_hold_seconds = sec;
+  try {
+    await api('/api/config', { method: 'POST', body: JSON.stringify(currentConfig) });
+    highlightHoldChip(sec);
+    showToast(`Max trade hold timer set to ${sec}s`);
+  } catch (e) { showToast(e.message, true); }
+}
+
+function highlightHoldChip(sec) {
+  [15, 30, 60, 180].forEach(v => {
+    const el = $('hold' + v);
+    if (el) el.classList.toggle('chip-accent', Number(sec) === v);
+  });
+}
+
+async function applySpeedPreset(preset) {
+  if (!currentConfig) currentConfig = await api('/api/config');
+  if (preset === 'turbo') {
+    currentConfig.poll_interval_ms = 250;
+    currentConfig.ai_call_interval_sec = 4;
+    currentConfig.cooldown_seconds = 2;
+    currentConfig.signal_threshold = 0.10;
+    currentConfig.prefer_maker_orders = false;
+    currentConfig.take_profit_bps = 18;
+    currentConfig.stop_loss_bps = 14;
+    currentConfig.trailing_stop_bps = 8;
+    currentConfig.max_hold_seconds = 30;
+    currentConfig.min_net_edge_bps = 0;
+  } else if (preset === 'fast') {
+    currentConfig.poll_interval_ms = 400;
+    currentConfig.ai_call_interval_sec = 5;
+    currentConfig.cooldown_seconds = 3;
+    currentConfig.signal_threshold = 0.14;
+    currentConfig.prefer_maker_orders = false;
+    currentConfig.take_profit_bps = 25;
+    currentConfig.stop_loss_bps = 18;
+    currentConfig.trailing_stop_bps = 10;
+    currentConfig.max_hold_seconds = 60;
+    currentConfig.min_net_edge_bps = 0;
+  } else {
+    currentConfig.poll_interval_ms = 800;
+    currentConfig.ai_call_interval_sec = 8;
+    currentConfig.cooldown_seconds = 6;
+    currentConfig.signal_threshold = 0.22;
+    currentConfig.prefer_maker_orders = true;
+    currentConfig.take_profit_bps = 35;
+    currentConfig.stop_loss_bps = 22;
+    currentConfig.trailing_stop_bps = 15;
+    currentConfig.max_hold_seconds = 180;
+    currentConfig.min_net_edge_bps = 6;
+  }
+  try {
+    await api('/api/config', { method: 'POST', body: JSON.stringify(currentConfig) });
+    highlightHoldChip(currentConfig.max_hold_seconds);
+    showToast(`Speed preset "${preset.toUpperCase()}" applied (${currentConfig.poll_interval_ms}ms loop, ${currentConfig.max_hold_seconds}s hold)!`);
   } catch (e) { showToast(e.message, true); }
 }
 

@@ -499,8 +499,8 @@ func (e *Engine) feedLoop(ctx context.Context) {
 		}
 
 		sleepMs := cfg.PollIntervalMs
-		if sleepMs < 500 {
-			sleepMs = 500
+		if sleepMs < 250 {
+			sleepMs = 250
 		}
 		select {
 		case <-ctx.Done():
@@ -1507,4 +1507,11 @@ func styleStr(useTaker bool) string {
 		return "TAKER"
 	}
 	return "MAKER"
+}
+
+func maxInt(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
 }

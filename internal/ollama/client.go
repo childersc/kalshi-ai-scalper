@@ -134,51 +134,31 @@ func (c *Client) DecideScalp(ctx context.Context, model string, temperature floa
 		return nil, errors.New("ollama model is not selected")
 	}
 
-	systemPrompt := `You are a disciplined quantitative perpetual-futures scalper trading on the Kalshi Perps (Margin) exchange.
-Your mission is to protect a small $12 margin account and only take high-probability, fee-aware micro-scalps.
-Rules:
-1. Always beat round-trip fees! Maker entries cost ~2 bps, taker exits cost ~12 bps (total ~14 bps maker+taker, or ~24 bps taker+taker).
-2. Prefer HOLD unless orderbook imbalance (OBI), aggressive tape delta, EMA momentum, and basis vs reference price align cleanly.
-3. If already in a position, output EXIT if momentum/orderflow sharply reverses against the position, or HOLD to let TP/SL/trailing stops execute. Never pyramid.
-4. Output ONLY a single valid JSON object with exact keys:
-{"action":"LONG|SHORT|EXIT|HOLD","confidence":0.0,"entry_style":"MAKER|TAKER","target_price":0.0,"take_profit_bps":35,"stop_loss_bps":22,"reasoning":"1-2 concise sentences"}`
+	systemPrompt := `Fast Kalshi Perps scalper ($12 margin). Return ONLY compact JSON:
+{"action":"LONG|SHORT|EXIT|HOLD","confidence":0.0,"entry_style":"TAKER|MAKER","reasoning":"max 12 words"}
+Be decisive when OBI, tape delta, and momentum align; EXIT open position on reversal.`
 
-	posLine := "FLAT (no open position)"
+	posLine := "FLAT"
 	if p.HasPosition {
-		posLine = fmt.Sprintf("OPEN %s | qty=%.2f | entry=$%.4f | unreal=$%+.4f (%+.1f bps) | hold=%.0fs",
-			p.PositionSide, p.PositionQty, p.PositionEntry, p.PositionUnrealUSD, p.PositionPnLBps, p.PositionHoldSec)
+		posLine = fmt.Sprintf("OPEN %s qty=%.2f entry=$%.4f pnl=%+.1fbps hold=%.0fs",
+			p.PositionSide, p.PositionQty, p.PositionEntry, p.PositionPnLBps, p.PositionHoldSec)
 	}
 
-	userPrompt := fmt.Sprintf(`PERP MARKET: %s (%s | %s | est leverage %.1fx)
-BOOK: bid=$%.4f | ask=$%.4f | mid=$%.4f | spread=%.2f bps | ref_price=$%.4f | basis=%+.2f bps
-TOP_BIDS: %s
-TOP_ASKS: %s
-RECENT_TAPE: %s
-SIGNALS: OBI=%+.2f (-1=sell,+1=buy) | TapeDelta=%+.2f | EMA_diff=%+.2f bps | RSI14=%.1f | ZScore=%+.2f | Vol=%.2f bps
-FEES: maker_rt=%.1f bps | taker_rt=%.1f bps
-QUANT_PREFILTER: %s (score=%+.2f) - %s
-POSITION: %s
-RISK: cash=$%.2f | max_margin=$%.2f | default_TP=%.0f bps | default_SL=%.0f bps | win_rate=%.1f%% | consec_losses=%d
-
-Return your JSON decision now.`,
-		p.Ticker, p.Title, p.AssetClass, p.Leverage,
-		p.BestBid, p.BestAsk, p.MidPrice, p.SpreadBps, p.ReferencePrice, p.BasisBps,
-		p.TopBids, p.TopAsks, p.RecentTape,
-		p.OBI, p.TapeDelta, p.EMADiffBps, p.RSI14, p.ZScore, p.VolatilityBps,
-		p.MakerRTFeeBps, p.TakerRTFeeBps,
-		p.QuantSuggestion, p.QuantScore, p.QuantReason,
-		posLine,
-		p.AvailableCashUSD, p.MaxMarginUSD, p.DefaultTPBps, p.DefaultSLBps,
-		p.RecentWinRatePct, p.ConsecutiveLosses,
+	userPrompt := fmt.Sprintf(`%s bid=%.4f ask=%.4f sp=%.1fbps basis=%+.1fbps | OBI=%+.2f tape=%+.2f ema=%+.1fbps rsi=%.0f z=%+.1f | quant=%s(%.2f) | pos=%s | tp=%.0fbps sl=%.0fbps`,
+		p.Ticker, p.BestBid, p.BestAsk, p.SpreadBps, p.BasisBps,
+		p.OBI, p.TapeDelta, p.EMADiffBps, p.RSI14, p.ZScore,
+		p.QuantSuggestion, p.QuantScore, posLine, p.DefaultTPBps, p.DefaultSLBps,
 	)
 
 	payload := map[string]any{
-		"model":  model,
-		"stream": false,
-		"format": "json",
+		"model":      model,
+		"stream":     false,
+		"format":     "json",
+		"think":      false,
+		"keep_alive": "10m",
 		"options": map[string]any{
 			"temperature": temperature,
-			"num_predict": 256,
+			"num_predict": 96,
 		},
 		"messages": []map[string]string{
 			{"role": "system", "content": systemPrompt},
