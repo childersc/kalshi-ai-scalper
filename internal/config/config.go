@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 )
 
@@ -92,7 +93,7 @@ func DefaultConfig(dataDir string) *Config {
 
 		OllamaURL:         "http://127.0.0.1:11434",
 		OllamaModel:       "llama3.2",
-		OllamaTimeoutSec:  20,
+		OllamaTimeoutSec:  45,
 		OllamaTemperature: 0.1,
 		AICallIntervalSec: 5,
 		MinAIConfidence:   0.52,
@@ -137,8 +138,8 @@ func (c *Config) Sanitize() {
 	if c.OllamaURL == "" {
 		c.OllamaURL = "http://127.0.0.1:11434"
 	}
-	if c.OllamaTimeoutSec < 3 {
-		c.OllamaTimeoutSec = 15
+	if c.OllamaTimeoutSec < 5 {
+		c.OllamaTimeoutSec = 45
 	}
 	if c.AICallIntervalSec < 2 {
 		c.AICallIntervalSec = 2
@@ -146,7 +147,9 @@ func (c *Config) Sanitize() {
 	if c.PollIntervalMs < 250 {
 		c.PollIntervalMs = 250
 	}
-	if c.ActiveTicker == "" {
+	c.ActiveTicker = strings.ToUpper(strings.TrimSpace(c.ActiveTicker))
+	// Auto-migrate legacy non-Perps event tickers (e.g. KXBTC15M-...) to KXBTCPERP so /margin/markets never 404s.
+	if c.ActiveTicker == "" || !strings.Contains(c.ActiveTicker, "PERP") {
 		c.ActiveTicker = "KXBTCPERP"
 	}
 	if c.StartingBankrollUSD <= 0 {

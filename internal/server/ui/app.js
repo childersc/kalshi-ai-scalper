@@ -157,12 +157,13 @@ function updateLiveCountdowns() {
 
   topPill.classList.remove('hidden', 'warn', 'urgent');
   if (urgency) topPill.classList.add(urgency);
-  $('topCountdownVal').textContent = remSec <= 0 ? 'CLOSING...' : formatted;
+  const expiredLabel = s.running ? 'CLOSING NOW' : 'TIME UP (PAUSED)';
+  $('topCountdownVal').textContent = remSec <= 0 ? (s.running ? 'CLOSING...' : 'PAUSED') : formatted;
 
   const cardVal = $('posTimerVal');
   const cardBar = $('posTimerBar');
   const cardElapsed = $('posElapsedVal');
-  if (cardVal) cardVal.textContent = remSec <= 0 ? 'CLOSING NOW' : formatted + ' left';
+  if (cardVal) cardVal.textContent = remSec <= 0 ? expiredLabel : formatted + ' left';
   if (cardElapsed) cardElapsed.textContent = `Held ${Math.floor(elapsedSec)}s / ${maxSec}s`;
   if (cardBar) {
     cardBar.style.width = pct.toFixed(1) + '%';
@@ -172,6 +173,7 @@ function updateLiveCountdowns() {
 
 function renderState(s) {
   if (!s) return;
+  if (currentConfig && s.active_ticker) currentConfig.active_ticker = s.active_ticker;
 
   // Heartbeat Strip
   $('hbDot').classList.remove('stale');
@@ -278,14 +280,21 @@ function renderPosition(s) {
     badge.className = 'badge badge-idle';
     box.innerHTML = '<div class="empty-msg">No open Perps position.</div>';
   } else {
-    badge.textContent = `${activePos.side} ${activePos.qty.toFixed(2)} (${activePos.leverage.toFixed(1)}x)`;
+    badge.textContent = `${activePos.ticker} • ${activePos.side} ${activePos.qty.toFixed(2)} (${activePos.leverage.toFixed(1)}x)`;
     badge.className = 'badge ' + (activePos.side === 'LONG' ? 'badge-running' : 'badge-live');
     const targets = computePosTargets(s, activePos);
     const pnlCls = activePos.unrealized_pnl_usd >= 0 ? 'pos' : 'neg';
+    const diffBanner = (s.active_ticker && activePos.ticker !== s.active_ticker)
+      ? `<div class="small" style="margin-bottom:6px;display:flex;justify-content:space-between;align-items:center;padding:4px 7px;background:rgba(59,130,246,0.12);border:1px solid rgba(59,130,246,0.35);border-radius:5px;">
+           <span class="mono">Open on <strong>${escapeHTML(activePos.ticker)}</strong></span>
+           <button class="chip chip-accent" onclick="selectInstrument('${escapeHTML(activePos.ticker)}')">View Chart</button>
+         </div>`
+      : '';
     box.innerHTML = `
+      ${diffBanner}
       <div class="timer-card">
         <div class="timer-top mono">
-          <span>⏱ Auto-Close Countdown</span>
+          <span>⏱ Auto-Close (${escapeHTML(activePos.ticker)})</span>
           <strong id="posTimerVal">--:--</strong>
         </div>
         <div class="timer-bar-bg"><div id="posTimerBar" class="timer-bar-fill" style="width:100%"></div></div>
@@ -768,6 +777,7 @@ async function selectInstrument(ticker) {
       method: 'POST',
       body: JSON.stringify({ ticker }),
     });
+    if (currentConfig) currentConfig.active_ticker = ticker;
     showToast('Switched Perp to ' + ticker);
   } catch (e) {
     showToast(e.message, true);
@@ -792,7 +802,7 @@ async function stopBot() {
 }
 
 async function triggerKillSwitch() {
-  const flatten = confirm('EMERGENCY PERPS KILL SWITCH:\n\nOK = Stop bot + Cancel ALL /margin/orders + FLATTEN open position\nCancel = Stop bot + Cancel ALL /margin/orders only');
+  const flatten = confirm('EMERGENCY PERPS KILL SWITCH:\n\nOK = Stop bot + Cancel ALL /margin/orders + FLATTEN ALL open positions\nCancel = Stop bot + Cancel ALL /margin/orders only');
   try {
     await api('/api/bot/kill', { method: 'POST', body: JSON.stringify({ flatten }) });
     showToast('KILL SWITCH EXECUTED!', true);
@@ -809,8 +819,10 @@ async function manualTrade(action) {
 
 async function manualClose() {
   try {
-    await api('/api/trade/close', { method: 'POST', body: JSON.stringify({ ticker: currentState?.active_ticker || '' }) });
-    showToast('Closed open Perps position');
+    const pos = getActivePosition(currentState);
+    const tkr = pos?.ticker || currentState?.active_ticker || '';
+    await api('/api/trade/close', { method: 'POST', body: JSON.stringify({ ticker: tkr }) });
+    showToast(`Closed open Perps position${tkr ? ' (' + tkr + ')' : ''}`);
   } catch (e) { showToast(e.message, true); }
 }
 
@@ -1012,32 +1024,35 @@ function closeSettings() { $('settingsModal').classList.add('hidden'); }
 function updateModeWarning() { $('liveWarning').classList.toggle('hidden', $('cfgMode').value !== 'LIVE'); }
 
 async function saveSettings(closeAfter = true) {
+  const numOr = (val, def) => { const n = parseFloat(val); return Number.isFinite(n) ? n : def; };
+  const intOr = (val, def) => { const n = parseInt(val, 10); return Number.isFinite(n) ? n : def; };
   const updated = {
     ...(currentConfig || {}),
+    active_ticker: currentState?.active_ticker || currentConfig?.active_ticker || 'KXBTCPERP',
     mode: $('cfgMode').value,
     kalshi_api_key_id: $('cfgKeyID').value.trim(),
     kalshi_private_key_path: $('cfgKeyPath').value.trim(),
     kalshi_private_key_pem: $('cfgKeyPEM').value.trim(),
     ollama_url: $('cfgOllamaURL').value.trim(),
     ollama_model: $('cfgOllamaModel').value.trim(),
-    ai_call_interval_sec: parseInt($('cfgAIInterval').value, 10) || 8,
-    min_ai_confidence: parseFloat($('cfgAIConf').value) || 0.55,
-    ollama_temperature: parseFloat($('cfgTemp').value) || 0.1,
-    ollama_timeout_sec: parseInt($('cfgOllamaTimeout').value, 10) || 25,
-    starting_bankroll_usd: parseFloat($('cfgBankroll').value) || 12,
-    max_margin_per_trade_usd: parseFloat($('cfgMaxMarginTrade').value) || 4,
-    max_total_margin_usd: parseFloat($('cfgMaxTotalMargin').value) || 8,
-    max_leverage: parseFloat($('cfgMaxLeverage').value) || 3,
-    max_daily_loss_usd: parseFloat($('cfgMaxDailyLoss').value) || 3,
-    max_consecutive_losses: parseInt($('cfgMaxConsecLoss').value, 10) || 3,
-    take_profit_bps: parseFloat($('cfgTPBps').value) || 35,
-    stop_loss_bps: parseFloat($('cfgSLBps').value) || 22,
-    trailing_stop_bps: parseFloat($('cfgTrailBps').value) || 15,
-    max_hold_seconds: parseInt($('cfgMaxHold').value, 10) || 180,
-    signal_threshold: parseFloat($('cfgSignalThresh').value) || 0.16,
-    max_spread_bps: parseFloat($('cfgMaxSpreadBps').value) || 15,
-    min_net_edge_bps: parseFloat($('cfgMinEdgeBps').value) || 6,
-    cooldown_seconds: parseInt($('cfgCooldown').value, 10) || 6,
+    ai_call_interval_sec: intOr($('cfgAIInterval').value, 5),
+    min_ai_confidence: numOr($('cfgAIConf').value, 0.52),
+    ollama_temperature: numOr($('cfgTemp').value, 0.1),
+    ollama_timeout_sec: intOr($('cfgOllamaTimeout').value, 45),
+    starting_bankroll_usd: numOr($('cfgBankroll').value, 12),
+    max_margin_per_trade_usd: numOr($('cfgMaxMarginTrade').value, 4),
+    max_total_margin_usd: numOr($('cfgMaxTotalMargin').value, 8),
+    max_leverage: numOr($('cfgMaxLeverage').value, 3),
+    max_daily_loss_usd: numOr($('cfgMaxDailyLoss').value, 3),
+    max_consecutive_losses: intOr($('cfgMaxConsecLoss').value, 3),
+    take_profit_bps: numOr($('cfgTPBps').value, 25),
+    stop_loss_bps: numOr($('cfgSLBps').value, 18),
+    trailing_stop_bps: numOr($('cfgTrailBps').value, 10),
+    max_hold_seconds: intOr($('cfgMaxHold').value, 60),
+    signal_threshold: numOr($('cfgSignalThresh').value, 0.14),
+    max_spread_bps: numOr($('cfgMaxSpreadBps').value, 15),
+    min_net_edge_bps: numOr($('cfgMinEdgeBps').value, 0),
+    cooldown_seconds: intOr($('cfgCooldown').value, 3),
     prefer_maker_orders: $('cfgPreferMaker').checked,
   };
   await api('/api/config', { method: 'POST', body: JSON.stringify(updated) });

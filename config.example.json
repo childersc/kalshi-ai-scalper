@@ -10,7 +10,7 @@
   "use_subaccount": 0,
   "ollama_url": "http://127.0.0.1:11434",
   "ollama_model": "llama3.2",
-  "ollama_timeout_sec": 20,
+  "ollama_timeout_sec": 45,
   "ollama_temperature": 0.1,
   "ai_call_interval_sec": 5,
   "min_ai_confidence": 0.52,

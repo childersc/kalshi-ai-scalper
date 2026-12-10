@@ -146,6 +146,10 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 	if incoming.KalshiPrivKeyPEM == "__CONFIGURED__" {
 		incoming.KalshiPrivKeyPEM = current.KalshiPrivKeyPEM
 	}
+	// ActiveTicker changes go through /api/instrument/select; preserve current ticker so stale config forms never clobber it.
+	if current.ActiveTicker != "" {
+		incoming.ActiveTicker = current.ActiveTicker
+	}
 	if err := s.cfgStore.Save(&incoming); err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return

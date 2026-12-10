@@ -201,7 +201,10 @@ func (e *Engine) ReloadClients() {
 	e.kalshiKeyAlgo = keyAlgo
 	e.kalshiAuthOK = signer != nil
 	e.ollamaClient = ollama.NewClient(cfg.OllamaURL, time.Duration(cfg.OllamaTimeoutSec)*time.Second)
+	e.lastOllamaError = ""
+	e.lastAICallAt = time.Time{}
 	e.mu.Unlock()
+	e.broadcast()
 }
 
 // KalshiClient returns the current Kalshi Perps API client.
@@ -250,14 +253,28 @@ func (e *Engine) CheckOllama(ctx context.Context) ([]ollama.ModelInfo, error) {
 			}
 		}
 		if !found {
-			// Pick best available chat model (avoid embed-only models if possible)
-			chosen := models[0].Name
+			// Pick fastest available chat model: prefer non-vision, non-embed models first
+			chosen := ""
 			for _, m := range models {
 				lower := strings.ToLower(m.Name)
-				if !strings.Contains(lower, "embed") && !strings.Contains(lower, "nomic") {
+				if !strings.Contains(lower, "embed") && !strings.Contains(lower, "nomic") &&
+					!strings.Contains(lower, "vl") && !strings.Contains(lower, "vision") &&
+					!strings.Contains(lower, "llava") && !strings.Contains(lower, "bakllava") {
 					chosen = m.Name
 					break
 				}
+			}
+			if chosen == "" {
+				for _, m := range models {
+					lower := strings.ToLower(m.Name)
+					if !strings.Contains(lower, "embed") && !strings.Contains(lower, "nomic") {
+						chosen = m.Name
+						break
+					}
+				}
+			}
+			if chosen == "" {
+				chosen = models[0].Name
 			}
 			cfg.OllamaModel = chosen
 			_ = e.cfgStore.Save(&cfg)
@@ -265,7 +282,7 @@ func (e *Engine) CheckOllama(ctx context.Context) ([]ollama.ModelInfo, error) {
 		}
 	} else {
 		e.mu.Lock()
-		e.lastOllamaError = "Ollama is running, but no models are installed. Run: ollama pull qwen2.5:7b"
+		e.lastOllamaError = "Ollama is running, but no models are installed. Run: ollama pull qwen2.5:3b"
 		e.mu.Unlock()
 	}
 
@@ -345,6 +362,12 @@ func (e *Engine) SelectInstrument(ctx context.Context, ticker string) error {
 	if ticker == "" {
 		return errors.New("perps ticker is required (e.g. KXBTCPERP)")
 	}
+	if !strings.Contains(ticker, "PERP") {
+		return fmt.Errorf("%s is not a Kalshi Perps ticker (must end in PERP, e.g. KXBTCPERP)", ticker)
+	}
+	if _, err := e.KalshiClient().GetPerpMarket(ctx, ticker); err != nil {
+		return fmt.Errorf("perps market %s not available: %w", ticker, err)
+	}
 
 	cfg := e.cfgStore.Get()
 	cfg.ActiveTicker = ticker
@@ -357,6 +380,7 @@ func (e *Engine) SelectInstrument(ctx context.Context, ticker string) error {
 	e.activeMarket = nil
 	e.activeBook = nil
 	e.recentTrades = nil
+	e.lastPollError = ""
 	e.mu.Unlock()
 
 	e.addLog("INFO", fmt.Sprintf("Switched active Perps instrument to %s", ticker))
@@ -441,7 +465,7 @@ func (e *Engine) Stop(reason string) {
 	e.broadcast()
 }
 
-// EmergencyKillSwitch stops trading, cancels ALL resting Perps orders (/margin/orders), and optionally flattens.
+// EmergencyKillSwitch stops trading, cancels ALL resting Perps orders (/margin/orders), and optionally flattens ALL open positions.
 func (e *Engine) EmergencyKillSwitch(ctx context.Context, flatten bool) error {
 	e.Stop("EMERGENCY KILL SWITCH TRIGGERED")
 	cfg := e.cfgStore.Get()
@@ -458,9 +482,12 @@ func (e *Engine) EmergencyKillSwitch(ctx context.Context, flatten bool) error {
 		}
 	}
 
-	if flatten && cfg.ActiveTicker != "" {
-		if err := e.ManualClosePosition(ctx, cfg.ActiveTicker, "Kill switch emergency flatten"); err != nil {
-			e.addLog("WARN", "Kill switch flatten: "+err.Error())
+	if flatten {
+		openPos := e.ledger.OpenPositions(string(cfg.Mode))
+		for _, p := range openPos {
+			if err := e.ManualClosePosition(ctx, p.Ticker, "Kill switch emergency flatten"); err != nil {
+				e.addLog("WARN", fmt.Sprintf("Kill switch flatten %s: %v", p.Ticker, err))
+			}
 		}
 	}
 	e.broadcast()
@@ -556,9 +583,12 @@ func (e *Engine) PollOnce(ctx context.Context, tradeEnabled bool) error {
 	wg.Wait()
 
 	if mErr != nil {
+		// Even if ActiveTicker fails, ALWAYS mark and auto-exit any open positions on other tickers!
+		e.manageBackgroundOpenPositions(ctx, cfg, tradeEnabled, "")
 		return fmt.Errorf("get perp market %s: %w", cfg.ActiveTicker, mErr)
 	}
 	if oErr != nil {
+		e.manageBackgroundOpenPositions(ctx, cfg, tradeEnabled, "")
 		return fmt.Errorf("get perp orderbook %s: %w", cfg.ActiveTicker, oErr)
 	}
 
@@ -599,6 +629,9 @@ func (e *Engine) PollOnce(ctx context.Context, tradeEnabled bool) error {
 	pos := e.ledger.UpdateMark(string(cfg.Mode), cfg.ActiveTicker, ob.BestBid, ob.BestAsk, ob.MidPrice)
 	e.reconcilePendingOrders(ctx, cfg, ob, makerBps)
 	pos = e.ledger.GetPosition(string(cfg.Mode), cfg.ActiveTicker)
+
+	// Always mark-to-market & auto-close any open positions on OTHER tickers (so browsing charts never strands a live trade!)
+	e.manageBackgroundOpenPositions(ctx, cfg, tradeEnabled, cfg.ActiveTicker)
 
 	quantSig := strategy.EvaluateEntry(cfg, mkt, snap, makerBps, takerBps)
 	e.mu.Lock()
@@ -675,11 +708,34 @@ func (e *Engine) PollOnce(ctx context.Context, tradeEnabled bool) error {
 
 	case config.StrategyHybridAI:
 		if quantSig.SetupTriggered {
-			e.setPipelineNote(fmt.Sprintf("Quant triggered %s (score %+.2f) → Consulting Ollama (%s)...", quantSig.Action, quantSig.Score, cfg.OllamaModel))
-			e.maybeTriggerOllamaAsync(cfg, mkt, ob, trades, snap, quantSig, nil, true)
+			// Zero-latency fast-path: if fresh cached Ollama bias already agrees with quant, execute in 0ms without blocking!
+			e.mu.RLock()
+			cachedAI := e.lastAI
+			e.mu.RUnlock()
+			maxAge := time.Duration(maxInt(20, cfg.AICallIntervalSec*3)) * time.Second
+			var cachedFresh bool
+			if cachedAI != nil {
+				if ts, err := time.Parse(time.RFC3339, cachedAI.Timestamp); err == nil && time.Since(ts) <= maxAge {
+					cachedFresh = true
+				}
+			}
+			if cachedFresh && cachedAI.Action == quantSig.Action && cachedAI.Confidence >= cfg.MinAIConfidence {
+				style := cachedAI.EntryStyle
+				if !cfg.PreferMakerOrders {
+					style = "TAKER"
+				}
+				e.setPipelineNote(fmt.Sprintf("⚡ Instant Hybrid %s (cached Ollama %.0f%% + quant %+.2f)", quantSig.Action, cachedAI.Confidence*100, quantSig.Score))
+				if err := e.executeEntry(ctx, cfg, mkt, ob, quantSig.Action, style, quantSig.TargetPrice, 0, cachedAI.Confidence, cachedAI.Reasoning, "Instant Hybrid (cached Ollama bias + quant)"); err != nil {
+					e.addLog("WARN", "Fast-path entry skipped: "+err.Error())
+				}
+				// Refresh Ollama bias asynchronously in background
+				e.maybeTriggerOllamaAsync(cfg, mkt, ob, trades, snap, quantSig, nil, false)
+			} else {
+				e.setPipelineNote(fmt.Sprintf("Quant triggered %s (score %+.2f) → Consulting Ollama (%s)...", quantSig.Action, quantSig.Score, cfg.OllamaModel))
+				e.maybeTriggerOllamaAsync(cfg, mkt, ob, trades, snap, quantSig, nil, true)
+			}
 		} else {
-			e.setPipelineNote(fmt.Sprintf("Scanning %s (%s) • Periodic Ollama scan every %ds", cfg.ActiveTicker, quantSig.Reason, cfg.AICallIntervalSec))
-			// Still run periodic Ollama scan for live visibility once warmed up (analysis-only unless quant triggered)
+			e.setPipelineNote(fmt.Sprintf("Scanning %s (%s) • Background Ollama refresh every %ds", cfg.ActiveTicker, quantSig.Reason, cfg.AICallIntervalSec))
 			if snap.TickCount >= 3 && snap.BestBid > 0 && snap.BestAsk > 0 {
 				e.maybeTriggerOllamaAsync(cfg, mkt, ob, trades, snap, quantSig, nil, false)
 			}
@@ -696,6 +752,60 @@ func (e *Engine) PollOnce(ctx context.Context, tradeEnabled bool) error {
 
 	e.broadcast()
 	return nil
+}
+
+// manageBackgroundOpenPositions marks-to-market and enforces TP/SL/Trailing/MaxHold exits on ANY open positions
+// whose ticker differs from the currently viewed ActiveTicker (or when ActiveTicker fails to poll).
+func (e *Engine) manageBackgroundOpenPositions(ctx context.Context, cfg config.Config, tradeEnabled bool, skipTicker string) {
+	openList := e.ledger.OpenPositions(string(cfg.Mode))
+	if len(openList) == 0 {
+		return
+	}
+	kc := e.KalshiClient()
+	for _, p := range openList {
+		if p.Qty <= 0 || strings.EqualFold(p.Ticker, skipTicker) {
+			continue
+		}
+		ob, err := kc.GetPerpOrderbook(ctx, p.Ticker, 5)
+		if err != nil {
+			continue
+		}
+		mkt, _ := kc.GetPerpMarket(ctx, p.Ticker)
+		if mkt != nil {
+			if ob.BestBid == 0 {
+				ob.BestBid = kalshi.ParseFloat(mkt.Bid)
+			}
+			if ob.BestAsk == 0 {
+				ob.BestAsk = kalshi.ParseFloat(mkt.Ask)
+			}
+		}
+		if ob.BestBid > 0 && ob.BestAsk > 0 {
+			ob.MidPrice = math.Round(((ob.BestBid+ob.BestAsk)/2.0)*1000000) / 1000000
+		}
+		updatedPos := e.ledger.UpdateMark(string(cfg.Mode), p.Ticker, ob.BestBid, ob.BestAsk, ob.MidPrice)
+		if updatedPos == nil || !tradeEnabled {
+			continue
+		}
+		bgSnap := strategy.MicrostructureSnapshot{
+			Ticker:   p.Ticker,
+			BestBid:  ob.BestBid,
+			BestAsk:  ob.BestAsk,
+			MidPrice: ob.MidPrice,
+		}
+		exitDec := strategy.EvaluatePositionExit(cfg, bgSnap, strategy.ActivePositionView{
+			Ticker:           updatedPos.Ticker,
+			Side:             updatedPos.Side,
+			Qty:              updatedPos.Qty,
+			EntryPrice:       updatedPos.EntryPrice,
+			BestFavorableBps: updatedPos.BestFavorableBps,
+			HoldSeconds:      time.Since(updatedPos.OpenedAt).Seconds(),
+		})
+		if exitDec.ShouldExit {
+			if err := e.executeExit(ctx, cfg, mkt, ob, updatedPos, exitDec.ExitPrice, exitDec.UseTaker, exitDec.Reason); err != nil {
+				e.addLog("ERROR", fmt.Sprintf("Background Perps exit (%s) failed: %v", updatedPos.Ticker, err))
+			}
+		}
+	}
 }
 
 func (e *Engine) setPipelineNote(note string) {
@@ -780,9 +890,16 @@ func (e *Engine) maybeTriggerOllamaAsync(cfg config.Config, mkt *kalshi.PerpMark
 
 		dec, err := e.OllamaClient().DecideScalp(ctx, cfg.OllamaModel, cfg.OllamaTemperature, pCtx)
 		if err != nil {
+			isTimeout := errors.Is(err, context.DeadlineExceeded) || strings.Contains(strings.ToLower(err.Error()), "deadline exceeded") || strings.Contains(strings.ToLower(err.Error()), "timeout")
 			e.mu.Lock()
-			e.ollamaConnected = false
-			e.lastOllamaError = fmt.Sprintf("Model '%s' error: %v", cfg.OllamaModel, err)
+			if isTimeout {
+				// Ollama IS reachable, just this model took too long (e.g. heavy 7B/8B vision or thinking model)
+				e.ollamaConnected = true
+				e.lastOllamaError = fmt.Sprintf("Model '%s' timed out after %ds — heavy/vision models are slow for scalping. Try 'ollama pull qwen2.5:3b' or switch to Quant Only.", cfg.OllamaModel, cfg.OllamaTimeoutSec)
+			} else {
+				e.ollamaConnected = false
+				e.lastOllamaError = fmt.Sprintf("Model '%s' error: %v", cfg.OllamaModel, err)
+			}
 			e.mu.Unlock()
 			e.addLog("WARN", fmt.Sprintf("Ollama (%s) call failed: %v", cfg.OllamaModel, err))
 			e.broadcast()
@@ -909,6 +1026,15 @@ func (e *Engine) ManualClosePosition(ctx context.Context, ticker, reason string)
 		ticker = cfg.ActiveTicker
 	}
 	pos := e.ledger.GetPosition(string(cfg.Mode), ticker)
+	if pos == nil {
+		// If user is viewing a different Perp (or invalid ticker), close the actual open position!
+		openList := e.ledger.OpenPositions(string(cfg.Mode))
+		if len(openList) > 0 {
+			p := openList[0]
+			pos = &p
+			ticker = p.Ticker
+		}
+	}
 	if pos == nil {
 		return fmt.Errorf("no open %s position on %s", cfg.Mode, ticker)
 	}
@@ -1185,13 +1311,14 @@ func (e *Engine) executeExit(ctx context.Context, cfg config.Config, mkt *kalshi
 	}
 
 	// DEMO / LIVE reduce_only IOC Perps exit via POST /margin/orders
-	// Give 3 ticks of slippage cushion on IOC stop/TP exits so it fills reliably
+	// Give generous slippage cushion (max 5 ticks or 15 bps) on IOC exits so stops/time-stops always fill immediately
 	tick := kalshi.ParseFloat(tickSize)
+	cushion := math.Max(tick*5, price*0.0015)
 	limitPx := price
 	if bookSide == "ask" {
-		limitPx = kalshi.SnapTick(price-tick*3, tickSize)
+		limitPx = kalshi.SnapTick(math.Max(tick, price-cushion), tickSize)
 	} else {
-		limitPx = kalshi.SnapTick(price+tick*3, tickSize)
+		limitPx = kalshi.SnapTick(price+cushion, tickSize)
 	}
 
 	orderReq := &kalshi.CreateMarginOrderRequest{
@@ -1213,6 +1340,32 @@ func (e *Engine) executeExit(ctx context.Context, cfg config.Config, mkt *kalshi
 	}
 	resp, err := e.KalshiClient().CreateMarginOrder(ctx, orderReq)
 	if err != nil {
+		// Check if position was already closed/liquidated externally on Kalshi so local ledger never gets stuck
+		if livePosList, pErr := e.KalshiClient().GetMarginPositions(ctx, pos.Ticker); pErr == nil {
+			var liveQty float64
+			for _, lp := range livePosList {
+				if strings.EqualFold(lp.MarketTicker, pos.Ticker) {
+					liveQty += math.Abs(kalshi.ParseFloat(lp.Position))
+				}
+			}
+			if liveQty < 0.0001 {
+				_, _ = e.ledger.RecordClose(ledger.ExecutionRecord{
+					Mode:          string(cfg.Mode),
+					OrderID:       "SYNC-FLAT-" + clientOrderID[:8],
+					ClientOrderID: clientOrderID,
+					Ticker:        pos.Ticker,
+					Side:          pos.Side,
+					BookSide:      bookSide,
+					Style:         "SYNC",
+					Qty:           pos.Qty,
+					Price:         price,
+					FeeUSD:        0,
+					TriggerReason: "Reconciled: already flat on Kalshi (" + reason + ")",
+				})
+				e.addLog("WARN", fmt.Sprintf("[%s] Position %s was already flat on Kalshi — reconciled local ledger.", cfg.Mode, pos.Ticker))
+				return nil
+			}
+		}
 		return fmt.Errorf("kalshi perps exit order failed: %w", err)
 	}
 	filledQty := kalshi.ParseFloat(resp.FillCount)
