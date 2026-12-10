@@ -113,26 +113,26 @@ impl Default for Config {
             use_subaccount: 0,
 
             ollama_url: "http://127.0.0.1:11434".to_string(),
-            ollama_model: "llama3.2".to_string(),
-            ollama_timeout_sec: 45,
+            ollama_model: "qwen2.5:3b".to_string(),
+            ollama_timeout_sec: 60,
             ollama_temperature: 0.1,
             ai_call_interval_sec: 5,
             min_ai_confidence: 0.52,
 
             active_ticker: "KXBTCPERP".to_string(),
-            poll_interval_ms: 350,
+            poll_interval_ms: 300,
 
             strategy_mode: StrategyMode::HybridAI,
-            signal_threshold: 0.14,
-            prefer_maker_orders: false,
+            signal_threshold: 0.16,
+            prefer_maker_orders: true,
             maker_order_ttl_sec: 6,
-            take_profit_bps: 25.0,
+            take_profit_bps: 30.0,
             stop_loss_bps: 18.0,
-            trailing_stop_bps: 10.0,
-            max_hold_seconds: 60,
-            min_net_edge_bps: 0.0,
+            trailing_stop_bps: 12.0,
+            max_hold_seconds: 90,
+            min_net_edge_bps: 8.0,
             max_spread_bps: 15.0,
-            cooldown_seconds: 3,
+            cooldown_seconds: 4,
             default_maker_fee_bps: 2.0,
             default_taker_fee_bps: 12.0,
 
@@ -158,8 +158,8 @@ impl Config {
         if self.ollama_url.trim().is_empty() {
             self.ollama_url = "http://127.0.0.1:11434".to_string();
         }
-        if self.ollama_timeout_sec < 5 {
-            self.ollama_timeout_sec = 45;
+        if self.ollama_timeout_sec < 30 {
+            self.ollama_timeout_sec = 60;
         }
         if self.ai_call_interval_sec < 2 {
             self.ai_call_interval_sec = 2;
@@ -185,7 +185,7 @@ impl Config {
             self.max_daily_loss_usd = 3.0;
         }
         if self.take_profit_bps < 2.0 {
-            self.take_profit_bps = 25.0;
+            self.take_profit_bps = 30.0;
         }
         if self.stop_loss_bps < 2.0 {
             self.stop_loss_bps = 18.0;
@@ -212,7 +212,7 @@ impl Config {
             self.min_ai_confidence = 0.52;
         }
         if !(0.05..=0.80).contains(&self.signal_threshold) {
-            self.signal_threshold = 0.14;
+            self.signal_threshold = 0.16;
         }
         if self.maker_order_ttl_sec < 2 {
             self.maker_order_ttl_sec = 6;
@@ -241,40 +241,44 @@ impl Config {
     pub fn apply_speed_preset(&mut self, preset: SpeedPreset) {
         match preset {
             SpeedPreset::Turbo => {
+                // Instant Taker IOC (24 bps RT fee) -> TP 40 bps guarantees +16 bps net profit on TP!
                 self.poll_interval_ms = 200;
                 self.ai_call_interval_sec = 4;
-                self.cooldown_seconds = 2;
-                self.signal_threshold = 0.10;
-                self.prefer_maker_orders = false;
-                self.take_profit_bps = 18.0;
-                self.stop_loss_bps = 14.0;
-                self.trailing_stop_bps = 8.0;
-                self.max_hold_seconds = 30;
-                self.min_net_edge_bps = 0.0;
-            }
-            SpeedPreset::Fast => {
-                self.poll_interval_ms = 350;
-                self.ai_call_interval_sec = 5;
                 self.cooldown_seconds = 3;
-                self.signal_threshold = 0.14;
+                self.signal_threshold = 0.15;
                 self.prefer_maker_orders = false;
-                self.take_profit_bps = 25.0;
-                self.stop_loss_bps = 18.0;
-                self.trailing_stop_bps = 10.0;
+                self.take_profit_bps = 40.0;
+                self.stop_loss_bps = 24.0;
+                self.trailing_stop_bps = 14.0;
                 self.max_hold_seconds = 60;
                 self.min_net_edge_bps = 0.0;
             }
+            SpeedPreset::Fast => {
+                // Fee-Smart Maker entry (2 bps in + 12 bps exit = 14 bps RT) -> TP 28 bps gives +14 bps net!
+                self.poll_interval_ms = 300;
+                self.ai_call_interval_sec = 5;
+                self.cooldown_seconds = 3;
+                self.signal_threshold = 0.14;
+                self.prefer_maker_orders = true;
+                self.maker_order_ttl_sec = 6;
+                self.take_profit_bps = 28.0;
+                self.stop_loss_bps = 18.0;
+                self.trailing_stop_bps = 10.0;
+                self.max_hold_seconds = 90;
+                self.min_net_edge_bps = 6.0;
+            }
             SpeedPreset::Balanced => {
-                self.poll_interval_ms = 750;
+                self.poll_interval_ms = 600;
                 self.ai_call_interval_sec = 8;
                 self.cooldown_seconds = 5;
                 self.signal_threshold = 0.22;
                 self.prefer_maker_orders = true;
-                self.take_profit_bps = 35.0;
-                self.stop_loss_bps = 22.0;
-                self.trailing_stop_bps = 15.0;
+                self.maker_order_ttl_sec = 10;
+                self.take_profit_bps = 45.0;
+                self.stop_loss_bps = 25.0;
+                self.trailing_stop_bps = 16.0;
                 self.max_hold_seconds = 180;
-                self.min_net_edge_bps = 6.0;
+                self.min_net_edge_bps = 10.0;
             }
         }
         self.sanitize();

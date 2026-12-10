@@ -196,6 +196,27 @@ impl Client {
         dec.timestamp = Utc::now();
         Ok(dec)
     }
+
+    pub async fn pull_model(&self, model: &str) -> Result<()> {
+        let url = format!("{}/api/pull", self.base_url);
+        let body = serde_json::json!({
+            "name": model,
+            "stream": false
+        });
+        let resp = reqwest::Client::builder()
+            .timeout(Duration::from_secs(600))
+            .build()?
+            .post(&url)
+            .json(&body)
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            let status = resp.status().as_u16();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(anyhow!("ollama pull HTTP {}: {}", status, text));
+        }
+        Ok(())
+    }
 }
 
 pub fn pick_best_model(models: &[ModelInfo]) -> Option<String> {

@@ -546,10 +546,11 @@ mod tests {
         assert!(sig.setup_triggered);
         assert_eq!(sig.action, "LONG");
 
-        // Verify TP hit on exact +25 bps move
+        // Verify TP hit on exact take_profit_bps move
+        let tp_mult = 1.0 + cfg.take_profit_bps / 10_000.0;
         let tp_snap = MicrostructureSnapshot {
-            best_bid: 4.7500 * 1.0025,
-            mid_price: 4.7500 * 1.0025,
+            best_bid: 4.7500 * tp_mult,
+            mid_price: 4.7500 * tp_mult,
             ..Default::default()
         };
         let exit = evaluate_position_exit(

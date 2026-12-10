@@ -808,13 +808,17 @@ impl ScalperApp {
                         ] {
                             if ui.selectable_value(&mut cur_strat, sm, sm.label()).changed() {
                                 let _ = self.engine.cfg_store.update(|c| c.strategy_mode = cur_strat);
-                                self.engine.publish_snapshot();
+                                self.engine.reload_clients();
                             }
                         }
                     });
 
                 ui.add_space(4.0);
-                ui.horizontal(|ui| {
+                let has_fast_model = snap
+                    .ollama_models
+                    .iter()
+                    .any(|m| m.size > 0 && m.size <= 3_500_000_000 && !crate::ollama::is_slow_vision_model(&m.name));
+                ui.horizontal_wrapped(|ui| {
                     let ask_btn = egui::Button::new(
                         RichText::new("⚡ Ask Ollama Now").strong().color(Color32::BLACK),
                     )
@@ -830,20 +834,26 @@ impl ScalperApp {
                             let _ = eng.check_ollama().await;
                         });
                     }
+                    if !has_fast_model && snap.ollama_connected {
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("⬇ Pull qwen2.5:3b").small().color(Color32::BLACK))
+                                    .fill(CYAN),
+                            )
+                            .on_hover_text("Download lightweight 1.9 GB qwen2.5:3b (~250ms per decision) directly into Ollama")
+                            .clicked()
+                        {
+                            let eng = self.engine.clone();
+                            self.rt.spawn(async move {
+                                if let Err(e) = eng.pull_ollama_model("qwen2.5:3b").await {
+                                    eng.set_toast(format!("Pull failed: {}", e), true);
+                                }
+                            });
+                        }
+                    }
                 });
 
-                if crate::ollama::is_slow_vision_model(&snap.config.ollama_model)
-                    && snap.config.strategy_mode != StrategyMode::QuantOnly
-                {
-                    ui.add_space(3.0);
-                    ui.label(
-                        RichText::new("💡 Vision model detected — for fastest scalps run 'ollama pull qwen2.5:3b' or use Quant Only (0ms).")
-                            .small()
-                            .color(AMBER),
-                    );
-                }
-
-                if !snap.last_ollama_error.is_empty() {
+                if !snap.last_ollama_error.is_empty() && snap.config.strategy_mode != StrategyMode::QuantOnly {
                     ui.add_space(3.0);
                     egui::Frame::new()
                         .fill(Color32::from_rgb(55, 22, 26))
@@ -855,14 +865,22 @@ impl ScalperApp {
                                     .small()
                                     .color(Color32::from_rgb(254, 202, 202)),
                             );
-                            if snap.config.strategy_mode != StrategyMode::QuantOnly {
-                                ui.add_space(3.0);
-                                if ui.small_button("⚡ Switch to Quant Only (0ms AI)").clicked() {
+                            ui.add_space(3.0);
+                            ui.horizontal_wrapped(|ui| {
+                                if ui.small_button("⚡ Quant Only (0ms)").clicked() {
                                     let _ = self.engine.cfg_store.update(|c| c.strategy_mode = StrategyMode::QuantOnly);
                                     self.engine.reload_clients();
                                     self.engine.set_toast("Switched to Quant Only (0ms AI)!", false);
                                 }
-                            }
+                                if ui.small_button("⬇ Install qwen2.5:3b").clicked() {
+                                    let eng = self.engine.clone();
+                                    self.rt.spawn(async move {
+                                        if let Err(e) = eng.pull_ollama_model("qwen2.5:3b").await {
+                                            eng.set_toast(format!("Pull failed: {}", e), true);
+                                        }
+                                    });
+                                }
+                            });
                         });
                 }
 
@@ -1082,6 +1100,25 @@ impl ScalperApp {
                             metric_inline(ui, "FEES(M/T)", &format!("{:.0}/{:.0}bps", s.maker_rt_fee_bps, s.taker_rt_fee_bps), AMBER);
                             let q_col = if q.action == "LONG" { GREEN } else if q.action == "SHORT" { RED } else { TEXT_MUTED };
                             metric_inline(ui, "QUANT", &format!("{} ({:+.2})", q.action, q.score), q_col);
+                            let est_rt_fee = if snap.config.prefer_maker_orders {
+                                (s.maker_rt_fee_bps * 0.5) + (s.taker_rt_fee_bps * 0.5)
+                            } else {
+                                s.taker_rt_fee_bps
+                            };
+                            if est_rt_fee > 0.0 && snap.config.take_profit_bps <= est_rt_fee {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "⚠ TP +{:.0}bps <= Fee {:.0}bps!",
+                                        snap.config.take_profit_bps, est_rt_fee
+                                    ))
+                                    .small()
+                                    .strong()
+                                    .color(RED),
+                                );
+                                if ui.small_button("Fix (🚀 Fast)").clicked() {
+                                    self.engine.apply_speed_preset(SpeedPreset::Fast);
+                                }
+                            }
                         });
                     });
 

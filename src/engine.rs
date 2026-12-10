@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-pub const APP_VERSION: &str = "3.0.1";
+pub const APP_VERSION: &str = "3.0.2";
 
 #[derive(Debug, Clone)]
 pub struct LogEntry {
@@ -440,6 +440,20 @@ impl Engine {
                 Err(err)
             }
         }
+    }
+
+    pub async fn pull_ollama_model(&self, model: &str) -> Result<()> {
+        let model = model.trim().to_string();
+        self.set_toast(format!("Downloading {} via local Ollama (1-2 min)...", model), false);
+        self.add_log("INFO", format!("Pulling fast Ollama model '{}' via /api/pull...", model));
+        let oc = self.inner.read().unwrap().ollama_client.clone();
+        oc.pull_model(&model).await?;
+        let _ = self.cfg_store.update(|c| c.ollama_model = model.clone());
+        let _ = self.check_ollama().await;
+        self.reload_clients();
+        self.set_toast(format!("Installed & selected {}! Ready for fast AI scalping.", model), false);
+        self.add_log("INFO", format!("Installed & selected local Ollama model '{}'", model));
+        Ok(())
     }
 
     pub async fn sync_margin_account(&self) -> Result<MarginBalanceResponse> {
@@ -1180,8 +1194,8 @@ impl Engine {
                             g.ollama_connected = true;
                             g.ollama_timed_out = true;
                             g.last_ollama_error = format!(
-                                "Model '{}' timed out ({}s) — vision/large models are slow. Run 'ollama pull qwen2.5:3b' or switch to Quant Only.",
-                                cfg.ollama_model, cfg.ollama_timeout_sec
+                                "Model '{}' timed out after {}s — 12B/vision models are too heavy for sub-second scalping. Click '⬇ Install qwen2.5:3b' below or use Quant Only.",
+                                cfg.ollama_model, oc.timeout_sec
                             );
                         } else {
                             g.ollama_connected = false;
