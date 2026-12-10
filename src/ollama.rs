@@ -56,18 +56,25 @@ pub struct PromptContext {
 #[derive(Clone)]
 pub struct Client {
     pub base_url: String,
+    pub timeout_sec: u64,
     http: reqwest::Client,
 }
 
 impl Client {
     pub fn new(base_url: impl Into<String>, timeout_sec: u64) -> Self {
         let base_url = base_url.into().trim_end_matches('/').to_string();
+        let timeout_sec = timeout_sec.max(30);
         let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(timeout_sec.max(5)))
+            .timeout(Duration::from_secs(timeout_sec))
+            .connect_timeout(Duration::from_secs(5))
             .pool_max_idle_per_host(4)
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
-        Self { base_url, http }
+        Self {
+            base_url,
+            timeout_sec,
+            http,
+        }
     }
 
     pub async fn list_models(&self) -> Result<Vec<ModelInfo>> {
@@ -82,7 +89,16 @@ impl Client {
             .get(&url)
             .timeout(Duration::from_secs(4))
             .send()
-            .await?;
+            .await
+            .map_err(|e| {
+                if e.is_connect() {
+                    anyhow!("cannot connect to Ollama at {} (is Ollama running?)", self.base_url)
+                } else if e.is_timeout() {
+                    anyhow!("Ollama /api/tags timed out")
+                } else {
+                    anyhow!("{:#}", e)
+                }
+            })?;
         if !resp.status().is_success() {
             return Err(anyhow!("ollama /api/tags HTTP {}", resp.status().as_u16()));
         }
@@ -128,6 +144,7 @@ impl Client {
             "keep_alive": "10m",
             "options": {
                 "temperature": temperature,
+                "num_ctx": 1024,
                 "num_predict": 96
             },
             "messages": [
@@ -143,7 +160,19 @@ impl Client {
         });
 
         let url = format!("{}/api/chat", self.base_url);
-        let resp = self.http.post(&url).json(&body).send().await?;
+        let resp = self.http.post(&url).json(&body).send().await.map_err(|e| {
+            if e.is_timeout() {
+                anyhow!(
+                    "timed out after {}s waiting for '{}' (model loading into VRAM or too large — try a smaller model like qwen2.5:3b or increase Timeout in Settings)",
+                    self.timeout_sec,
+                    model
+                )
+            } else if e.is_connect() {
+                anyhow!("connection refused at {} (is Ollama running?)", self.base_url)
+            } else {
+                anyhow!("request error: {:#}", e)
+            }
+        })?;
         if !resp.status().is_success() {
             let status = resp.status().as_u16();
             let text = resp.text().await.unwrap_or_default();
@@ -173,8 +202,12 @@ pub fn pick_best_model(models: &[ModelInfo]) -> Option<String> {
     if models.is_empty() {
         return None;
     }
-    // 1. Prefer fast non-vision, non-embed chat models first
-    for m in models {
+    // Sort candidates by smallest size (fastest inference for live scalping!)
+    let mut sorted = models.to_vec();
+    sorted.sort_by_key(|m| if m.size == 0 { u64::MAX } else { m.size });
+
+    // 1. Prefer smallest non-vision, non-embed chat model first
+    for m in &sorted {
         let lower = m.name.to_lowercase();
         if !lower.contains("embed")
             && !lower.contains("nomic")
@@ -187,14 +220,14 @@ pub fn pick_best_model(models: &[ModelInfo]) -> Option<String> {
             return Some(m.name.clone());
         }
     }
-    // 2. Fallback to any non-embed model
-    for m in models {
+    // 2. Fallback to smallest non-embed model
+    for m in &sorted {
         let lower = m.name.to_lowercase();
         if !lower.contains("embed") && !lower.contains("nomic") {
             return Some(m.name.clone());
         }
     }
-    Some(models[0].name.clone())
+    Some(sorted[0].name.clone())
 }
 
 pub fn is_slow_vision_model(name: &str) -> bool {

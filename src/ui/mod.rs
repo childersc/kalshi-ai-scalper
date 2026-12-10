@@ -312,7 +312,7 @@ impl ScalperApp {
                     kpi_card(
                         &mut cols[1],
                         "REALIZED NET P&L",
-                        &format!("{:+.4}", st.realized_net_pnl_usd),
+                        &format!("${:+.4}", st.realized_net_pnl_usd),
                         r_col,
                         &format!("ROI: {:+.2}% | Today: ${:+.4}", st.roi_pct, st.daily_net_pnl_usd),
                     );
@@ -768,17 +768,25 @@ impl ScalperApp {
                 });
 
                 ui.add_space(4.0);
-                // Model Dropdown
+                // Model Dropdown (sorted smallest/fastest first, showing size in GB)
                 let mut cur_model = snap.config.ollama_model.clone();
+                let mut sorted_models = snap.ollama_models.clone();
+                sorted_models.sort_by_key(|m| if m.size == 0 { u64::MAX } else { m.size });
                 egui::ComboBox::from_id_salt("quick_ollama_model")
                     .selected_text(&cur_model)
                     .width(ui.available_width())
                     .show_ui(ui, |ui| {
-                        for m in &snap.ollama_models {
-                            let tag = if crate::ollama::is_slow_vision_model(&m.name) {
-                                format!("{} (vision/slow)", m.name)
+                        for m in &sorted_models {
+                            let gb = m.size as f64 / 1_073_741_824.0;
+                            let size_tag = if gb >= 0.1 {
+                                format!(" ({:.1} GB)", gb)
                             } else {
-                                m.name.clone()
+                                String::new()
+                            };
+                            let tag = if crate::ollama::is_slow_vision_model(&m.name) {
+                                format!("{}{} [vision]", m.name, size_tag)
+                            } else {
+                                format!("{}{}", m.name, size_tag)
                             };
                             if ui.selectable_value(&mut cur_model, m.name.clone(), tag).changed() {
                                 let _ = self.engine.cfg_store.update(|c| c.ollama_model = cur_model.clone());
@@ -847,6 +855,14 @@ impl ScalperApp {
                                     .small()
                                     .color(Color32::from_rgb(254, 202, 202)),
                             );
+                            if snap.config.strategy_mode != StrategyMode::QuantOnly {
+                                ui.add_space(3.0);
+                                if ui.small_button("⚡ Switch to Quant Only (0ms AI)").clicked() {
+                                    let _ = self.engine.cfg_store.update(|c| c.strategy_mode = StrategyMode::QuantOnly);
+                                    self.engine.reload_clients();
+                                    self.engine.set_toast("Switched to Quant Only (0ms AI)!", false);
+                                }
+                            }
                         });
                 }
 
