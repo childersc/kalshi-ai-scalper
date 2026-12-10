@@ -49,6 +49,7 @@ pub struct ScalperApp {
 
     // Modals
     show_settings: bool,
+    show_pem_editor: bool,
     settings_draft: Config,
     kalshi_test_status: String,
     ollama_test_status: String,
@@ -77,6 +78,7 @@ impl ScalperApp {
             chart_tab: ChartTab::LivePrice,
             bottom_tab: BottomTab::ClosedTrades,
             show_settings: false,
+            show_pem_editor: false,
             settings_draft: cfg,
             kalshi_test_status: String::new(),
             ollama_test_status: String::new(),
@@ -667,6 +669,17 @@ impl ScalperApp {
                     .monospace()
                     .color(TEXT_MUTED),
                 );
+                if let Some(tp) = snap.tp_orders.iter().find(|t| t.ticker.eq_ignore_ascii_case(&pos.ticker)) {
+                    ui.label(
+                        RichText::new(format!(
+                            "📌 Resting Maker TP: ${:.4} (2 bps exit fee)",
+                            tp.price
+                        ))
+                        .small()
+                        .monospace()
+                        .color(GREEN),
+                    );
+                }
             });
     }
 
@@ -756,13 +769,13 @@ impl ScalperApp {
                 ui.add_space(3.0);
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Preset:").small().color(TEXT_MUTED));
-                    if ui.small_button("🎯 Sniper").on_hover_text("Recommended: Maker entry (14bps RT fee), TP +32 / SL -22 bps, 150s hold").clicked() {
+                    if ui.small_button("🎯 Maker 4bps").on_hover_text("Recommended: 2bps Maker entry + 2bps Maker TP = 4bps total fee! TP +35 / SL -28 bps, 5m hold").clicked() {
                         self.engine.apply_speed_preset(SpeedPreset::Fast);
                     }
-                    if ui.small_button("⚡ Turbo").on_hover_text("Instant Taker IOC (24bps RT fee), TP +42 / SL -28 bps, 120s hold").clicked() {
+                    if ui.small_button("⚡ Turbo").on_hover_text("Instant Taker entry + 2bps Maker TP = 14bps RT on wins, TP +45 / SL -30 bps, 4m hold").clicked() {
                         self.engine.apply_speed_preset(SpeedPreset::Turbo);
                     }
-                    if ui.small_button("⚖ Swing").on_hover_text("Selective Maker entry, TP +50 / SL -28 bps, 4m hold").clicked() {
+                    if ui.small_button("⚖ Swing 4bps").on_hover_text("Maker-both-ways (4bps RT fee), TP +65 / SL -38 bps, 10m hold").clicked() {
                         self.engine.apply_speed_preset(SpeedPreset::Balanced);
                     }
                 });
@@ -1310,12 +1323,26 @@ impl ScalperApp {
                         ui.label("Private Key Path (.pem):");
                         ui.text_edit_singleline(&mut self.settings_draft.kalshi_private_key_path);
                     });
-                    ui.label(RichText::new("Or paste PEM Private Key inline (Ed25519 or RSA):").small().color(TEXT_MUTED));
-                    ui.add(
-                        egui::TextEdit::multiline(&mut self.settings_draft.kalshi_private_key_pem)
-                            .desired_rows(3)
-                            .desired_width(f32::INFINITY),
-                    );
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Inline Private Key PEM (Ed25519/RSA):").small().color(TEXT_MUTED));
+                        let has_key = !self.settings_draft.kalshi_private_key_pem.trim().is_empty();
+                        if has_key {
+                            ui.label(RichText::new("🔒 Hidden for safety").small().color(GREEN));
+                        }
+                        if ui
+                            .small_button(if self.show_pem_editor { "Hide Key" } else { "Show / Edit Key" })
+                            .clicked()
+                        {
+                            self.show_pem_editor = !self.show_pem_editor;
+                        }
+                    });
+                    if self.show_pem_editor || self.settings_draft.kalshi_private_key_pem.trim().is_empty() {
+                        ui.add(
+                            egui::TextEdit::multiline(&mut self.settings_draft.kalshi_private_key_pem)
+                                .desired_rows(3)
+                                .desired_width(f32::INFINITY),
+                        );
+                    }
                     ui.horizontal(|ui| {
                         if ui.button("Test Kalshi Perps API").clicked() {
                             let mut save_cfg = self.settings_draft.clone();

@@ -129,7 +129,7 @@ impl Client {
             "PERP:{}({}) {:.1}x bid={:.4} ask={:.4} sp={:.1}bps basis={:+.1}bps\n\
              SIG:OBI={:+.2} tape={:+.2} ema={:+.1}bps rsi={:.0} z={:+.2} rtFee={:.0}bps\n\
              QUANT:{}({:+.2}) TP={:.0} SL={:.0} | {}\n\
-             Return JSON ONLY: {{\"action\":\"LONG|SHORT|HOLD|EXIT\",\"confidence\":0.0-1.0,\"entry_style\":\"TAKER|MAKER\",\"target_price\":{:.4},\"take_profit_bps\":{:.0},\"stop_loss_bps\":{:.0},\"reasoning\":\"<=10 words\"}}",
+             Return JSON ONLY: {{\"action\":\"HOLD|SHORT|LONG|EXIT\",\"confidence\":0.0-1.0,\"entry_style\":\"MAKER|TAKER\",\"target_price\":{:.4},\"take_profit_bps\":{:.0},\"stop_loss_bps\":{:.0},\"reasoning\":\"<=10 words\"}}",
             p.ticker, p.asset_class, p.leverage, p.best_bid, p.best_ask, p.spread_bps, p.basis_bps,
             p.obi, p.tape_delta, p.ema_diff_bps, p.rsi14, p.z_score, p.taker_rt_fee_bps,
             p.quant_suggestion, p.quant_score, p.default_tp_bps, p.default_sl_bps, pos_line,
@@ -157,7 +157,7 @@ impl Client {
             "messages": [
                 {
                     "role": "system",
-                    "content": "Fast Kalshi Perps scalper. Reply with ONLY a single compact JSON object, no markdown or extra text."
+                    "content": "Unbiased Kalshi Perps scalper. Reply with ONLY one compact JSON object. Default to HOLD when signals conflict. Call SHORT when OBI/tape/EMA are negative; call LONG only when positive; call EXIT if an open trade reverses."
                 },
                 {
                     "role": "user",

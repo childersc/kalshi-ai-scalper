@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-pub const APP_VERSION: &str = "3.1.2";
+pub const APP_VERSION: &str = "3.2.0";
 
 #[derive(Debug, Clone)]
 pub struct LogEntry {
@@ -41,6 +41,19 @@ pub struct PendingOrder {
     pub ai_confidence: f64,
     pub ai_reason: String,
     pub trigger_reason: String,
+}
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct RestingTPOrder {
+    pub order_id: String,
+    pub client_order_id: String,
+    pub mode: String,
+    pub ticker: String,
+    pub side: String,      // Position side: LONG or SHORT
+    pub book_side: String, // Closing side: ask (for LONG) or bid (for SHORT)
+    pub qty: f64,
+    pub price: f64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -83,6 +96,7 @@ pub struct AppSnapshot {
     pub stats: PerformanceStats,
     pub open_positions: Vec<OpenPosition>,
     pub pending_orders: Vec<PendingOrder>,
+    pub tp_orders: Vec<RestingTPOrder>,
     pub recent_closed_trades: Vec<ClosedTrade>,
     pub recent_executions: Vec<ExecutionRecord>,
     pub logs: Vec<LogEntry>,
@@ -131,6 +145,8 @@ struct EngineInner {
     last_entry_at: Option<Instant>,
 
     pending_orders: HashMap<String, PendingOrder>,
+    tp_orders: HashMap<String, RestingTPOrder>,
+    last_fill_poll: Option<Instant>,
     logs: Vec<LogEntry>,
     update_info: Option<UpdateInfo>,
     toast_message: Option<(String, bool, DateTime<Utc>)>,
@@ -189,6 +205,8 @@ impl Engine {
             last_ai_call_was_exec: false,
             last_entry_at: None,
             pending_orders: HashMap::new(),
+            tp_orders: HashMap::new(),
+            last_fill_poll: None,
             logs: Vec::new(),
             update_info: None,
             toast_message: None,
@@ -294,6 +312,7 @@ impl Engine {
             stats,
             open_positions,
             pending_orders: g.pending_orders.values().cloned().collect(),
+            tp_orders: g.tp_orders.values().cloned().collect(),
             recent_closed_trades: recent_closed,
             recent_executions: recent_execs,
             logs: g.logs.clone(),
@@ -588,7 +607,11 @@ impl Engine {
     pub async fn emergency_kill_switch(&self, flatten: bool) -> Result<()> {
         self.stop_bot("EMERGENCY KILL SWITCH");
         let cfg = self.cfg_store.get();
-        self.inner.write().unwrap().pending_orders.clear();
+        {
+            let mut g = self.inner.write().unwrap();
+            g.pending_orders.clear();
+            g.tp_orders.clear();
+        }
 
         if cfg.mode != TradingMode::Paper {
             let kc = self.inner.read().unwrap().kalshi_client.clone();
@@ -617,9 +640,9 @@ impl Engine {
 
     pub fn apply_speed_preset(&self, preset: SpeedPreset) {
         let name = match preset {
-            SpeedPreset::Turbo => "TURBO (Taker IOC, TP 42bps / 120s)",
-            SpeedPreset::Fast => "SNIPER (Maker 14bps RT, TP 32bps / 150s)",
-            SpeedPreset::Balanced => "SWING (Maker, TP 50bps / 240s)",
+            SpeedPreset::Turbo => "TURBO (Taker in + Maker TP = 14bps, TP 45bps / 4m)",
+            SpeedPreset::Fast => "MAKER 4BPS (2bps in + 2bps TP = 4bps, TP 35bps / 5m)",
+            SpeedPreset::Balanced => "SWING 4BPS (Maker both ways, TP 65bps / 10m)",
         };
         if let Ok(cfg) = self.cfg_store.update(|c| c.apply_speed_preset(preset)) {
             self.add_log(
@@ -813,7 +836,11 @@ impl Engine {
                     hold_seconds: hold_sec.max(0.0),
                 },
             );
+            let defer_to_maker_tp = self.has_resting_tp_for(&updated_pos.ticker)
+                && exit_dec.reason.starts_with("Take-profit hit")
+                && exit_dec.unrealized_bps < cfg.take_profit_bps + 8.0;
             if exit_dec.should_exit
+                && !defer_to_maker_tp
                 && self
                     .exit_in_flight
                     .compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed)
@@ -944,7 +971,11 @@ impl Engine {
                 "Managing {} {:.2} {} ({:+.1} bps | TP +{:.0} / SL -{:.0} bps)",
                 pos.side, pos.qty, pos.ticker, exit_dec.unrealized_bps, cfg.take_profit_bps, cfg.stop_loss_bps
             ));
+            let defer_to_maker_tp = self.has_resting_tp_for(&pos.ticker)
+                && exit_dec.reason.starts_with("Take-profit hit")
+                && exit_dec.unrealized_bps < cfg.take_profit_bps + 8.0;
             if exit_dec.should_exit
+                && !defer_to_maker_tp
                 && self
                     .exit_in_flight
                     .compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed)
@@ -1414,7 +1445,7 @@ impl Engine {
                 self.inner.write().unwrap().pending_orders.insert(po.order_id.clone(), po);
                 self.add_log("TRADE", format!("[PAPER] Resting MAKER {} {:.2} {} @ ${:.4}", side, qty, mkt.ticker, price));
             } else {
-                self.ledger.record_open(ExecutionRecord {
+                let opened = self.ledger.record_open(ExecutionRecord {
                     id: String::new(),
                     timestamp: Utc::now(),
                     mode: "PAPER".into(),
@@ -1441,6 +1472,7 @@ impl Engine {
                         side, qty, mkt.ticker, price, margin_req, eff_lev, fee
                     ),
                 );
+                self.place_maker_tp_order(cfg, Some(mkt), &opened).await;
             }
             self.inner.write().unwrap().last_entry_at = Some(Instant::now());
             return Ok(());
@@ -1493,7 +1525,7 @@ impl Engine {
         }
 
         if filled_qty > 0.0 {
-            self.ledger.record_open(ExecutionRecord {
+            let opened = self.ledger.record_open(ExecutionRecord {
                 id: String::new(),
                 timestamp: Utc::now(),
                 mode: cfg.mode.as_str().into(),
@@ -1525,6 +1557,8 @@ impl Engine {
                     total_fee
                 ),
             );
+            // Immediately post resting Maker Take-Profit (2 bps fee instead of 12 bps!)
+            self.place_maker_tp_order(cfg, Some(mkt), &opened).await;
         }
         if rem_qty > 0.0 && is_maker {
             let po = PendingOrder {
@@ -1543,6 +1577,18 @@ impl Engine {
                 trigger_reason: trigger_reason.into(),
             };
             self.inner.write().unwrap().pending_orders.insert(po.order_id.clone(), po);
+            self.add_log(
+                "TRADE",
+                format!(
+                    "[{}] Resting MAKER {} {:.2} {} @ ${:.4} (2 bps fee, TTL {}s)",
+                    cfg.mode.as_str(),
+                    side,
+                    rem_qty,
+                    mkt.ticker,
+                    price,
+                    cfg.maker_order_ttl_sec
+                ),
+            );
         }
         self.inner.write().unwrap().last_entry_at = Some(Instant::now());
         Ok(())
@@ -1557,6 +1603,9 @@ impl Engine {
         use_taker: bool,
         reason: &str,
     ) -> Result<()> {
+        // Cancel any resting Maker Take-Profit order first so reduce_only IOC never collides!
+        self.cancel_maker_tp_order(cfg, &pos.ticker).await;
+
         let tick_size = mkt
             .map(|m| if m.tick_size.is_empty() { "0.0001" } else { m.tick_size.as_str() })
             .unwrap_or("0.0001");
@@ -1713,20 +1762,237 @@ impl Engine {
         Ok(())
     }
 
+    /// Places a resting reduce_only post_only Maker Take-Profit limit order (2 bps fee instead of 12 bps!).
+    async fn place_maker_tp_order(&self, cfg: &Config, mkt: Option<&PerpMarket>, pos: &OpenPosition) {
+        self.cancel_maker_tp_order(cfg, &pos.ticker).await;
+
+        let tick_size = mkt
+            .map(|m| if m.tick_size.is_empty() { "0.0001" } else { m.tick_size.as_str() })
+            .unwrap_or("0.0001");
+        let raw_tp = if pos.side == "LONG" {
+            pos.entry_price * (1.0 + cfg.take_profit_bps / 10_000.0)
+        } else {
+            pos.entry_price * (1.0 - cfg.take_profit_bps / 10_000.0)
+        };
+        let tp_px = kalshi::snap_tick(raw_tp, tick_size);
+        let book_side = if pos.side == "SHORT" { "bid" } else { "ask" };
+        let cid = kalshi::new_client_order_id();
+        let tkr_key = pos.ticker.to_uppercase();
+
+        if cfg.mode == TradingMode::Paper {
+            let tp = RestingTPOrder {
+                order_id: format!("PAPER-TP-{}", &cid[..8]),
+                client_order_id: cid,
+                mode: "PAPER".into(),
+                ticker: pos.ticker.clone(),
+                side: pos.side.clone(),
+                book_side: book_side.into(),
+                qty: pos.qty,
+                price: tp_px,
+            };
+            self.inner.write().unwrap().tp_orders.insert(tkr_key, tp);
+            self.add_log(
+                "TRADE",
+                format!(
+                    "[PAPER] 📌 Resting MAKER TP (2 bps) {} {:.2} {} @ ${:.4} (+{:.0} bps)",
+                    pos.side, pos.qty, pos.ticker, tp_px, cfg.take_profit_bps
+                ),
+            );
+            return;
+        }
+
+        let kc = self.inner.read().unwrap().kalshi_client.clone();
+        let req = CreateMarginOrderRequest {
+            client_order_id: cid.clone(),
+            ticker: pos.ticker.clone(),
+            side: book_side.into(),
+            count: kalshi::format_count(pos.qty),
+            price: kalshi::format_price_for_tick(tp_px, tick_size),
+            time_in_force: "good_till_canceled".into(),
+            self_trade_prevention_type: "taker_at_cross".into(),
+            post_only: true,
+            cancel_order_on_pause: true,
+            reduce_only: true,
+            expiration_time: None,
+            market_version: mkt.and_then(|m| if m.market_version > 0 { Some(m.market_version) } else { None }),
+            subaccount: if cfg.use_subaccount > 0 { Some(cfg.use_subaccount) } else { None },
+        };
+
+        match kc.create_margin_order(&req).await {
+            Ok(resp) => {
+                let tp = RestingTPOrder {
+                    order_id: resp.order_id.clone(),
+                    client_order_id: resp.client_order_id,
+                    mode: cfg.mode.as_str().into(),
+                    ticker: pos.ticker.clone(),
+                    side: pos.side.clone(),
+                    book_side: book_side.into(),
+                    qty: pos.qty,
+                    price: tp_px,
+                };
+                self.inner.write().unwrap().tp_orders.insert(tkr_key, tp);
+                self.add_log(
+                    "TRADE",
+                    format!(
+                        "[{}] 📌 Resting MAKER TP (2 bps) {} {:.2} {} @ ${:.4} (+{:.0} bps)",
+                        cfg.mode.as_str(),
+                        pos.side,
+                        pos.qty,
+                        pos.ticker,
+                        tp_px,
+                        cfg.take_profit_bps
+                    ),
+                );
+            }
+            Err(e) => {
+                self.add_log(
+                    "WARN",
+                    format!("Could not post Maker TP on {} (will use regular exit): {}", pos.ticker, e),
+                );
+            }
+        }
+    }
+
+    async fn cancel_maker_tp_order(&self, cfg: &Config, ticker: &str) {
+        let existing = {
+            self.inner
+                .write()
+                .unwrap()
+                .tp_orders
+                .remove(&ticker.to_uppercase())
+        };
+        if let Some(tp) = existing {
+            if cfg.mode != TradingMode::Paper && !tp.order_id.starts_with("PAPER-") {
+                let kc = self.inner.read().unwrap().kalshi_client.clone();
+                let _ = kc.cancel_margin_order(&tp.order_id).await;
+            }
+        }
+    }
+
+    /// Continuously reconciles BOTH resting Maker entries and resting Maker Take-Profit orders (1s live polling!).
     async fn reconcile_pending_orders(&self, cfg: &Config, ob: &Orderbook, maker_bps: f64) {
-        let orders: Vec<PendingOrder> = self
-            .inner
-            .read()
-            .unwrap()
-            .pending_orders
-            .values()
-            .cloned()
-            .collect();
+        let now = Utc::now();
+        let (orders, tp_order, should_poll_fills, kc, active_mkt) = {
+            let mut g = self.inner.write().unwrap();
+            let ords: Vec<PendingOrder> = g.pending_orders.values().cloned().collect();
+            let tp = g.tp_orders.get(&ob.ticker.to_uppercase()).cloned();
+            let poll_due = g
+                .last_fill_poll
+                .map(|t| t.elapsed() >= Duration::from_secs(1))
+                .unwrap_or(true);
+            let need_live_poll = cfg.mode != TradingMode::Paper && (!ords.is_empty() || tp.is_some()) && poll_due;
+            if need_live_poll {
+                g.last_fill_poll = Some(Instant::now());
+            }
+            (ords, tp, need_live_poll, g.kalshi_client.clone(), g.active_market.clone())
+        };
+
+        // 1. Check resting Maker Take-Profit order first (PAPER instant check or LIVE 1s fill poll)
+        if let Some(tp) = tp_order {
+            if tp.mode == "PAPER" {
+                let tp_hit = (tp.side == "LONG" && ob.best_bid > 0.0 && ob.best_bid >= tp.price)
+                    || (tp.side == "SHORT" && ob.best_ask > 0.0 && ob.best_ask <= tp.price);
+                if tp_hit {
+                    self.inner.write().unwrap().tp_orders.remove(&tp.ticker.to_uppercase());
+                    let fee = kalshi::estimate_perp_fee_usd(tp.qty, tp.price, maker_bps);
+                    if let Ok(closed) = self.ledger.record_close(ExecutionRecord {
+                        id: String::new(),
+                        timestamp: now,
+                        mode: "PAPER".into(),
+                        action: "CLOSE".into(),
+                        order_id: tp.order_id.clone(),
+                        client_order_id: tp.client_order_id.clone(),
+                        ticker: tp.ticker.clone(),
+                        side: tp.side.clone(),
+                        book_side: tp.book_side.clone(),
+                        style: "MAKER".into(),
+                        qty: tp.qty,
+                        price: tp.price,
+                        notional_usd: tp.qty * tp.price,
+                        leverage: 1.0,
+                        fee_usd: fee,
+                        ai_confidence: 0.0,
+                        ai_reason: String::new(),
+                        trigger_reason: format!("Maker TP hit (2 bps fee, +${:.4} net)", 0.0),
+                    }) {
+                        self.add_log(
+                            "TRADE",
+                            format!(
+                                "[PAPER] 🎯 MAKER TP WIN {} {:.2} {} @ ${:.4} ({:+.1} bps | 2bps fee | Net ${:+.4})",
+                                closed.side, closed.qty, closed.ticker, tp.price, closed.move_bps, closed.net_pnl_usd
+                            ),
+                        );
+                    }
+                }
+            } else if should_poll_fills {
+                if let Ok(fills) = kc.get_margin_fills(&tp.ticker, 15).await {
+                    let matching: Vec<_> = fills.into_iter().filter(|f| f.order_id == tp.order_id).collect();
+                    let total_fqty: f64 = matching.iter().map(|f| kalshi::parse_f64(&f.count)).sum();
+                    if total_fqty > 0.0 {
+                        let total_notional: f64 = matching
+                            .iter()
+                            .map(|f| kalshi::parse_f64(&f.count) * kalshi::parse_f64(&f.price))
+                            .sum();
+                        let avg_px = if total_fqty > 0.0 { total_notional / total_fqty } else { tp.price };
+                        let total_fee: f64 = matching.iter().map(|f| kalshi::parse_f64(&f.fee)).sum();
+                        let fee = if total_fee > 0.0 {
+                            total_fee
+                        } else {
+                            kalshi::estimate_perp_fee_usd(total_fqty, avg_px, maker_bps)
+                        };
+                        if total_fqty >= tp.qty - 0.001 {
+                            self.inner.write().unwrap().tp_orders.remove(&tp.ticker.to_uppercase());
+                        }
+                        if let Ok(closed) = self.ledger.record_close(ExecutionRecord {
+                            id: String::new(),
+                            timestamp: now,
+                            mode: cfg.mode.as_str().into(),
+                            action: "CLOSE".into(),
+                            order_id: tp.order_id.clone(),
+                            client_order_id: tp.client_order_id.clone(),
+                            ticker: tp.ticker.clone(),
+                            side: tp.side.clone(),
+                            book_side: tp.book_side.clone(),
+                            style: "MAKER".into(),
+                            qty: total_fqty,
+                            price: avg_px,
+                            notional_usd: total_fqty * avg_px,
+                            leverage: 1.0,
+                            fee_usd: fee,
+                            ai_confidence: 0.0,
+                            ai_reason: String::new(),
+                            trigger_reason: "Maker Take-Profit filled (2 bps fee)".into(),
+                        }) {
+                            self.add_log(
+                                "TRADE",
+                                format!(
+                                    "[{}] 🎯 MAKER TP FILLED {} {:.2} {} @ ${:.4} ({:+.1} bps | fee ${:.4} | Net ${:+.4})",
+                                    cfg.mode.as_str(),
+                                    closed.side,
+                                    closed.qty,
+                                    closed.ticker,
+                                    avg_px,
+                                    closed.move_bps,
+                                    closed.total_fees_usd,
+                                    closed.net_pnl_usd
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
         if orders.is_empty() {
             return;
         }
-        let now = Utc::now();
-        let kc = self.inner.read().unwrap().kalshi_client.clone();
+
+        // 2. Check resting Maker entry orders (PAPER instant check or LIVE 1s fill poll + TTL expiry)
+        let live_fills = if should_poll_fills {
+            kc.get_margin_fills(&ob.ticker, 15).await.ok()
+        } else {
+            None
+        };
 
         for po in orders {
             if !po.ticker.eq_ignore_ascii_case(&ob.ticker) {
@@ -1737,7 +2003,7 @@ impl Engine {
                     || (po.side == "SHORT" && ob.best_bid > 0.0 && ob.best_bid >= po.price);
                 if filled {
                     let fee = kalshi::estimate_perp_fee_usd(po.qty, po.price, maker_bps);
-                    let _ = self.ledger.record_open(ExecutionRecord {
+                    if let Ok(opened) = self.ledger.record_open(ExecutionRecord {
                         id: String::new(),
                         timestamp: now,
                         mode: po.mode.clone(),
@@ -1756,9 +2022,11 @@ impl Engine {
                         ai_confidence: po.ai_confidence,
                         ai_reason: po.ai_reason.clone(),
                         trigger_reason: po.trigger_reason.clone(),
-                    });
-                    self.inner.write().unwrap().pending_orders.remove(&po.order_id);
-                    self.add_log("TRADE", format!("[PAPER] MAKER FILLED {} {:.2} {} @ ${:.4}", po.side, po.qty, po.ticker, po.price));
+                    }) {
+                        self.inner.write().unwrap().pending_orders.remove(&po.order_id);
+                        self.add_log("TRADE", format!("[PAPER] MAKER FILLED (2 bps) {} {:.2} {} @ ${:.4}", po.side, po.qty, po.ticker, po.price));
+                        self.place_maker_tp_order(cfg, active_mkt.as_ref(), &opened).await;
+                    }
                 } else if now > po.expires_at {
                     self.inner.write().unwrap().pending_orders.remove(&po.order_id);
                     self.add_log("INFO", format!("[PAPER] Maker order {} expired unfilled", po.order_id));
@@ -1766,37 +2034,71 @@ impl Engine {
                 continue;
             }
 
-            if now > po.expires_at {
+            // LIVE / DEMO: check 1s live fills FIRST (instant detection, no 8-12s blind spot!)
+            let expired = now > po.expires_at;
+            let fills_to_check = if expired {
                 let _ = kc.cancel_margin_order(&po.order_id).await;
                 self.inner.write().unwrap().pending_orders.remove(&po.order_id);
-                if let Ok(fills) = kc.get_margin_fills(&po.ticker, 10).await {
-                    for f in fills.into_iter().filter(|f| f.order_id == po.order_id) {
-                        let fqty = kalshi::parse_f64(&f.count);
-                        if fqty > 0.0 {
-                            let fpx = kalshi::parse_f64(&f.price);
-                            let ffee = kalshi::parse_f64(&f.fee);
-                            let _ = self.ledger.record_open(ExecutionRecord {
-                                id: String::new(),
-                                timestamp: now,
-                                mode: cfg.mode.as_str().into(),
-                                action: "OPEN".into(),
-                                order_id: po.order_id.clone(),
-                                client_order_id: po.client_order_id.clone(),
-                                ticker: po.ticker.clone(),
-                                side: po.side.clone(),
-                                book_side: po.book_side.clone(),
-                                style: "MAKER".into(),
-                                qty: fqty,
-                                price: fpx,
-                                notional_usd: fqty * fpx,
-                                leverage: po.leverage,
-                                fee_usd: ffee,
-                                ai_confidence: po.ai_confidence,
-                                ai_reason: po.ai_reason.clone(),
-                                trigger_reason: po.trigger_reason.clone(),
-                            });
-                        }
+                kc.get_margin_fills(&po.ticker, 15).await.ok()
+            } else {
+                live_fills.clone()
+            };
+
+            if let Some(fills) = fills_to_check {
+                let matching: Vec<_> = fills.into_iter().filter(|f| f.order_id == po.order_id).collect();
+                let total_fqty: f64 = matching.iter().map(|f| kalshi::parse_f64(&f.count)).sum();
+                if total_fqty > 0.0 {
+                    let total_notional: f64 = matching
+                        .iter()
+                        .map(|f| kalshi::parse_f64(&f.count) * kalshi::parse_f64(&f.price))
+                        .sum();
+                    let avg_px = if total_fqty > 0.0 { total_notional / total_fqty } else { po.price };
+                    let total_fee: f64 = matching.iter().map(|f| kalshi::parse_f64(&f.fee)).sum();
+                    let fee = if total_fee > 0.0 {
+                        total_fee
+                    } else {
+                        kalshi::estimate_perp_fee_usd(total_fqty, avg_px, maker_bps)
+                    };
+                    self.inner.write().unwrap().pending_orders.remove(&po.order_id);
+                    if !expired && total_fqty < po.qty - 0.001 {
+                        let _ = kc.cancel_margin_order(&po.order_id).await;
                     }
+                    if let Ok(opened) = self.ledger.record_open(ExecutionRecord {
+                        id: String::new(),
+                        timestamp: now,
+                        mode: cfg.mode.as_str().into(),
+                        action: "OPEN".into(),
+                        order_id: po.order_id.clone(),
+                        client_order_id: po.client_order_id.clone(),
+                        ticker: po.ticker.clone(),
+                        side: po.side.clone(),
+                        book_side: po.book_side.clone(),
+                        style: "MAKER".into(),
+                        qty: total_fqty,
+                        price: avg_px,
+                        notional_usd: total_fqty * avg_px,
+                        leverage: po.leverage,
+                        fee_usd: fee,
+                        ai_confidence: po.ai_confidence,
+                        ai_reason: po.ai_reason.clone(),
+                        trigger_reason: po.trigger_reason.clone(),
+                    }) {
+                        self.add_log(
+                            "TRADE",
+                            format!(
+                                "[{}] MAKER FILLED (2 bps) {} {:.2} {} @ ${:.4} (fee ${:.4})",
+                                cfg.mode.as_str(),
+                                po.side,
+                                total_fqty,
+                                po.ticker,
+                                avg_px,
+                                fee
+                            ),
+                        );
+                        self.place_maker_tp_order(cfg, active_mkt.as_ref(), &opened).await;
+                    }
+                } else if expired {
+                    self.add_log("INFO", format!("[{}] Maker order {} expired unfilled", cfg.mode.as_str(), po.order_id));
                 }
             }
         }
@@ -1817,6 +2119,14 @@ impl Engine {
             .pending_orders
             .values()
             .any(|p| p.ticker.eq_ignore_ascii_case(ticker))
+    }
+
+    fn has_resting_tp_for(&self, ticker: &str) -> bool {
+        self.inner
+            .read()
+            .unwrap()
+            .tp_orders
+            .contains_key(&ticker.to_uppercase())
     }
 
     fn set_pipeline_note(&self, note: String) {

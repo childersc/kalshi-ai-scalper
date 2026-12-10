@@ -424,10 +424,12 @@ pub fn evaluate_entry(
     } else {
         "TAKER"
     };
+    // v3.2.0 always places a resting Maker Take-Profit (2 bps):
+    // Maker entry + Maker TP = 4 bps RT; Taker entry + Maker TP = 14 bps RT
     let expected_rt_fee_bps = if cfg.prefer_maker_orders {
-        maker_fee_bps + taker_fee_bps
+        maker_fee_bps * 2.0
     } else {
-        taker_fee_bps * 2.0
+        taker_fee_bps + maker_fee_bps
     };
     let expected_net_edge = cfg.take_profit_bps - expected_rt_fee_bps;
     if expected_net_edge <= 0.0 || (cfg.min_net_edge_bps > 0.0 && expected_net_edge < cfg.min_net_edge_bps) {

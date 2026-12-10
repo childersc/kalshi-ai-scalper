@@ -123,25 +123,25 @@ impl Default for Config {
             poll_interval_ms: 300,
 
             strategy_mode: StrategyMode::HybridAI,
-            signal_threshold: 0.26,
+            signal_threshold: 0.20,
             prefer_maker_orders: true,
-            maker_order_ttl_sec: 8,
-            take_profit_bps: 32.0,
-            stop_loss_bps: 22.0,
-            trailing_stop_bps: 10.0,
-            max_hold_seconds: 150,
+            maker_order_ttl_sec: 12,
+            take_profit_bps: 35.0,
+            stop_loss_bps: 28.0,
+            trailing_stop_bps: 14.0,
+            max_hold_seconds: 300,
             min_net_edge_bps: 8.0,
-            max_spread_bps: 12.0,
+            max_spread_bps: 10.0,
             cooldown_seconds: 6,
             default_maker_fee_bps: 2.0,
             default_taker_fee_bps: 12.0,
 
             starting_bankroll_usd: 12.0,
-            max_margin_per_trade_usd: 4.0,
+            max_margin_per_trade_usd: 3.0,
             max_total_margin_usd: 8.0,
             max_leverage: 3.0,
-            max_daily_loss_usd: 3.0,
-            max_consecutive_losses: 3,
+            max_daily_loss_usd: 2.5,
+            max_consecutive_losses: 4,
         }
     }
 }
@@ -175,26 +175,26 @@ impl Config {
             self.starting_bankroll_usd = 12.0;
         }
         if self.max_margin_per_trade_usd <= 0.0 {
-            self.max_margin_per_trade_usd = 4.0;
+            self.max_margin_per_trade_usd = 3.0;
         }
         if self.max_total_margin_usd <= 0.0 {
             self.max_total_margin_usd = 8.0;
         }
         self.max_leverage = self.max_leverage.clamp(1.0, 20.0);
         if self.max_daily_loss_usd <= 0.0 {
-            self.max_daily_loss_usd = 3.0;
+            self.max_daily_loss_usd = 2.5;
         }
         if self.take_profit_bps < 2.0 {
-            self.take_profit_bps = 32.0;
+            self.take_profit_bps = 35.0;
         }
         if self.stop_loss_bps < 2.0 {
-            self.stop_loss_bps = 22.0;
+            self.stop_loss_bps = 28.0;
         }
         if self.trailing_stop_bps < 0.0 {
             self.trailing_stop_bps = 0.0;
         }
         if self.max_spread_bps < 1.0 {
-            self.max_spread_bps = 12.0;
+            self.max_spread_bps = 10.0;
         }
         if self.cooldown_seconds < 1 {
             self.cooldown_seconds = 1;
@@ -212,10 +212,10 @@ impl Config {
             self.min_ai_confidence = 0.55;
         }
         if !(0.05..=0.80).contains(&self.signal_threshold) {
-            self.signal_threshold = 0.26;
+            self.signal_threshold = 0.20;
         }
         if self.maker_order_ttl_sec < 2 {
-            self.maker_order_ttl_sec = 8;
+            self.maker_order_ttl_sec = 12;
         }
     }
 
@@ -241,44 +241,47 @@ impl Config {
     pub fn apply_speed_preset(&mut self, preset: SpeedPreset) {
         match preset {
             SpeedPreset::Turbo => {
-                // Fast Taker IOC (24 bps RT fee) -> TP 42 bps (+18 bps net), 0.18 breakout trigger
+                // Fast Taker IOC entry + Resting Maker TP exit (14 bps RT on wins!)
                 self.poll_interval_ms = 250;
                 self.ai_call_interval_sec = 5;
                 self.cooldown_seconds = 5;
                 self.signal_threshold = 0.18;
                 self.prefer_maker_orders = false;
-                self.take_profit_bps = 42.0;
-                self.stop_loss_bps = 28.0;
-                self.trailing_stop_bps = 12.0;
-                self.max_hold_seconds = 120;
-                self.min_net_edge_bps = 10.0;
+                self.take_profit_bps = 45.0;
+                self.stop_loss_bps = 30.0;
+                self.trailing_stop_bps = 16.0;
+                self.max_hold_seconds = 240;
+                self.max_spread_bps = 10.0;
+                self.min_net_edge_bps = 8.0;
             }
             SpeedPreset::Fast => {
-                // Fee-Smart Sniper (Recommended): Maker entry (2 bps in + 12 bps out = 14 bps RT) -> TP 32 bps (+18 bps net!)
+                // Maker-Both-Ways (2 bps in + 2 bps Maker TP = 4 bps total fee — 6x cheaper!)
                 self.poll_interval_ms = 300;
                 self.ai_call_interval_sec = 6;
                 self.cooldown_seconds = 6;
                 self.signal_threshold = 0.20;
                 self.prefer_maker_orders = true;
-                self.maker_order_ttl_sec = 8;
-                self.take_profit_bps = 32.0;
-                self.stop_loss_bps = 22.0;
-                self.trailing_stop_bps = 10.0;
-                self.max_hold_seconds = 150;
+                self.maker_order_ttl_sec = 12;
+                self.take_profit_bps = 35.0;
+                self.stop_loss_bps = 28.0;
+                self.trailing_stop_bps = 14.0;
+                self.max_hold_seconds = 300;
+                self.max_spread_bps = 10.0;
                 self.min_net_edge_bps = 8.0;
             }
             SpeedPreset::Balanced => {
-                // High-conviction swings: Maker entry, wider TP 50 bps / SL 28 bps
-                self.poll_interval_ms = 500;
+                // Swing Maker-Both-Ways (4 bps RT fee, 65 bps TP / 38 bps SL / 10m hold)
+                self.poll_interval_ms = 400;
                 self.ai_call_interval_sec = 8;
                 self.cooldown_seconds = 8;
-                self.signal_threshold = 0.34;
+                self.signal_threshold = 0.22;
                 self.prefer_maker_orders = true;
-                self.maker_order_ttl_sec = 12;
-                self.take_profit_bps = 50.0;
-                self.stop_loss_bps = 28.0;
-                self.trailing_stop_bps = 14.0;
-                self.max_hold_seconds = 240;
+                self.maker_order_ttl_sec = 15;
+                self.take_profit_bps = 65.0;
+                self.stop_loss_bps = 38.0;
+                self.trailing_stop_bps = 18.0;
+                self.max_hold_seconds = 600;
+                self.max_spread_bps = 12.0;
                 self.min_net_edge_bps = 12.0;
             }
         }
