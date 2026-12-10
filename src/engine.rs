@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-pub const APP_VERSION: &str = "3.0.2";
+pub const APP_VERSION: &str = "3.1.0";
 
 #[derive(Debug, Clone)]
 pub struct LogEntry {
@@ -26,6 +26,7 @@ pub struct LogEntry {
 }
 
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 pub struct PendingOrder {
     pub order_id: String,
     pub client_order_id: String,
@@ -43,6 +44,7 @@ pub struct PendingOrder {
 }
 
 #[derive(Debug, Clone, Default)]
+#[allow(dead_code)]
 pub struct AppSnapshot {
     pub version: String,
     pub running: bool,
@@ -139,7 +141,7 @@ pub struct Engine {
     pub cfg_store: ConfigStore,
     pub ledger: Ledger,
     inner: Arc<RwLock<EngineInner>>,
-    snapshot: Arc<RwLock<AppSnapshot>>,
+    snapshot: Arc<RwLock<Arc<AppSnapshot>>>,
     ai_thinking: Arc<AtomicBool>,
     exit_in_flight: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
@@ -196,21 +198,24 @@ impl Engine {
             cfg_store,
             ledger,
             inner: Arc::new(RwLock::new(inner)),
-            snapshot: Arc::new(RwLock::new(AppSnapshot::default())),
+            snapshot: Arc::new(RwLock::new(Arc::new(AppSnapshot::default()))),
             ai_thinking: Arc::new(AtomicBool::new(false)),
             exit_in_flight: Arc::new(AtomicBool::new(false)),
             shutdown: Arc::new(AtomicBool::new(false)),
         };
         eng.add_log(
             "INFO",
-            "Native Rust Kalshi Perps Terminal v3.0.0 ready (zero browser, 200ms Position Guardian active).",
+            format!(
+                "Native Rust Kalshi Perps Terminal v{} ready (zero browser, 200ms Position Guardian active).",
+                APP_VERSION
+            ),
         );
         eng.publish_snapshot();
         eng
     }
 
-    pub fn snapshot(&self) -> AppSnapshot {
-        self.snapshot.read().unwrap().clone()
+    pub fn snapshot(&self) -> Arc<AppSnapshot> {
+        Arc::clone(&self.snapshot.read().unwrap())
     }
 
     pub fn set_toast(&self, msg: impl Into<String>, is_err: bool) {
@@ -296,7 +301,7 @@ impl Engine {
             toast_message: g.toast_message.clone(),
         };
         drop(g);
-        *self.snapshot.write().unwrap() = snap;
+        *self.snapshot.write().unwrap() = Arc::new(snap);
     }
 
     pub fn spawn_background_tasks(&self, rt: &tokio::runtime::Handle) {
@@ -978,7 +983,8 @@ impl Engine {
             ));
             return Ok(());
         }
-        if let Some(last_entry) = self.inner.read().unwrap().last_entry_at {
+        let last_entry_opt = { self.inner.read().unwrap().last_entry_at };
+        if let Some(last_entry) = last_entry_opt {
             let cd = Duration::from_secs(cfg.cooldown_seconds);
             if last_entry.elapsed() < cd {
                 let rem = (cd - last_entry.elapsed()).as_secs_f64();

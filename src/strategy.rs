@@ -22,6 +22,7 @@ pub struct MicrostructureSnapshot {
     pub mid_price: f64,
     pub reference_price: f64,
     pub basis_bps: f64,
+    pub ref_momentum_bps: f64,
     pub spread_bps: f64,
     pub obi: f64,
     pub tape_delta: f64,
@@ -34,6 +35,8 @@ pub struct MicrostructureSnapshot {
     pub maker_rt_fee_bps: f64,
     pub taker_rt_fee_bps: f64,
     pub tick_count: usize,
+    pub consec_bull_ticks: usize,
+    pub consec_bear_ticks: usize,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -47,6 +50,7 @@ pub struct QuantSignal {
 }
 
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 pub struct ActivePositionView {
     pub ticker: String,
     pub side: String,
@@ -71,7 +75,11 @@ pub struct MicrostructureTracker {
     ticks: VecDeque<PriceTick>,
     ema_fast: f64,
     ema_slow: f64,
+    ref_ema_fast: f64,
+    ref_ema_slow: f64,
     tick_count: usize,
+    consec_bull: usize,
+    consec_bear: usize,
 }
 
 impl MicrostructureTracker {
@@ -82,7 +90,11 @@ impl MicrostructureTracker {
             ticks: VecDeque::with_capacity(max_ticks.max(60)),
             ema_fast: 0.0,
             ema_slow: 0.0,
+            ref_ema_fast: 0.0,
+            ref_ema_slow: 0.0,
             tick_count: 0,
+            consec_bull: 0,
+            consec_bear: 0,
         }
     }
 
@@ -91,7 +103,11 @@ impl MicrostructureTracker {
         self.ticks.clear();
         self.ema_fast = 0.0;
         self.ema_slow = 0.0;
+        self.ref_ema_fast = 0.0;
+        self.ref_ema_slow = 0.0;
         self.tick_count = 0;
+        self.consec_bull = 0;
+        self.consec_bear = 0;
     }
 
     pub fn history(&self) -> Vec<PriceTick> {
@@ -126,10 +142,21 @@ impl MicrostructureTracker {
                 self.ema_fast = mid;
                 self.ema_slow = mid;
             } else {
-                let af = 2.0 / 6.0; // EMA-5
-                let aslow = 2.0 / 16.0; // EMA-15
+                let af = 2.0 / 7.0; // EMA-6
+                let aslow = 2.0 / 21.0; // EMA-20
                 self.ema_fast = af * mid + (1.0 - af) * self.ema_fast;
                 self.ema_slow = aslow * mid + (1.0 - aslow) * self.ema_slow;
+            }
+            if ref_px > 0.0 {
+                if self.ref_ema_fast == 0.0 {
+                    self.ref_ema_fast = ref_px;
+                    self.ref_ema_slow = ref_px;
+                } else {
+                    let raf = 2.0 / 5.0; // Oracle EMA-4 (fast lead signal)
+                    let ras = 2.0 / 13.0; // Oracle EMA-12
+                    self.ref_ema_fast = raf * ref_px + (1.0 - raf) * self.ref_ema_fast;
+                    self.ref_ema_slow = ras * ref_px + (1.0 - ras) * self.ref_ema_slow;
+                }
             }
             if self.ticks.len() >= self.max_ticks {
                 self.ticks.pop_front();
@@ -143,16 +170,25 @@ impl MicrostructureTracker {
             });
         }
 
-        // Orderbook Imbalance (top 5 levels)
-        let bid_vol: f64 = ob.bids.iter().take(5).map(|l| l.qty).sum();
-        let ask_vol: f64 = ob.asks.iter().take(5).map(|l| l.qty).sum();
-        let obi = if bid_vol + ask_vol > 0.0 {
-            (bid_vol - ask_vol) / (bid_vol + ask_vol)
+        // Top-of-book weighted Orderbook Imbalance (L1=55%, L2=30%, L3=15% — ignores deep spoof walls!)
+        let weights = [0.55f64, 0.30, 0.15];
+        let mut bid_w = 0.0;
+        let mut ask_w = 0.0;
+        for (i, w) in weights.iter().enumerate() {
+            if let Some(l) = ob.bids.get(i) {
+                bid_w += l.qty * w;
+            }
+            if let Some(l) = ob.asks.get(i) {
+                ask_w += l.qty * w;
+            }
+        }
+        let obi = if bid_w + ask_w > 0.0 {
+            (bid_w - ask_w) / (bid_w + ask_w)
         } else {
             0.0
         };
 
-        // Recent Tape Delta
+        // Recent Tape Delta (last 20 trades)
         let mut buy_v = 0.0;
         let mut sell_v = 0.0;
         for tr in trades.iter().take(20) {
@@ -175,6 +211,12 @@ impl MicrostructureTracker {
             0.0
         };
 
+        let ref_momentum_bps = if self.ref_ema_slow > 0.0 {
+            ((self.ref_ema_fast - self.ref_ema_slow) / self.ref_ema_slow) * 10_000.0
+        } else {
+            0.0
+        };
+
         let ema_diff_bps = if self.ema_slow > 0.0 {
             ((self.ema_fast - self.ema_slow) / self.ema_slow) * 10_000.0
         } else {
@@ -182,6 +224,19 @@ impl MicrostructureTracker {
         };
 
         let (rsi14, z_score, vol_bps) = compute_window_stats(&self.ticks);
+
+        // Compute directional composite for multi-tick persistence tracking
+        let raw_dir = composite_score(obi, tape_delta, ema_diff_bps, basis_bps, ref_momentum_bps);
+        if raw_dir >= 0.14 {
+            self.consec_bull += 1;
+            self.consec_bear = 0;
+        } else if raw_dir <= -0.14 {
+            self.consec_bear += 1;
+            self.consec_bull = 0;
+        } else {
+            self.consec_bull = 0;
+            self.consec_bear = 0;
+        }
 
         MicrostructureSnapshot {
             ticker: mkt.ticker.clone(),
@@ -191,6 +246,7 @@ impl MicrostructureTracker {
             mid_price: mid,
             reference_price: ref_px,
             basis_bps,
+            ref_momentum_bps,
             spread_bps: ob.spread_bps,
             obi,
             tape_delta,
@@ -203,8 +259,29 @@ impl MicrostructureTracker {
             maker_rt_fee_bps: maker_fee_bps * 2.0,
             taker_rt_fee_bps: taker_fee_bps * 2.0,
             tick_count: self.tick_count,
+            consec_bull_ticks: self.consec_bull,
+            consec_bear_ticks: self.consec_bear,
         }
     }
+}
+
+fn composite_score(
+    obi: f64,
+    tape_delta: f64,
+    ema_diff_bps: f64,
+    basis_bps: f64,
+    ref_momentum_bps: f64,
+) -> f64 {
+    let ema_norm = (ema_diff_bps / 6.0).clamp(-1.0, 1.0);
+    let ref_mom_norm = (ref_momentum_bps / 5.0).clamp(-1.0, 1.0);
+    // Negative basis means Perp is cheap vs live oracle -> bullish convergence!
+    let basis_edge = (-basis_bps / 10.0).clamp(-1.0, 1.0);
+
+    0.26 * ref_mom_norm
+        + 0.24 * basis_edge
+        + 0.20 * ema_norm
+        + 0.16 * obi
+        + 0.14 * tape_delta
 }
 
 fn compute_window_stats(ticks: &VecDeque<PriceTick>) -> (f64, f64, f64) {
@@ -233,7 +310,7 @@ fn compute_window_stats(ticks: &VecDeque<PriceTick>) -> (f64, f64, f64) {
         100.0 - (100.0 / (1.0 + gains / losses))
     };
 
-    // Bollinger Z-score & volatility bps (last 20 ticks)
+    // Bollinger Z-score & realized volatility bps (last 20 ticks)
     let w_start = n.saturating_sub(20);
     let slice_len = (n - w_start) as f64;
     let mean: f64 = ticks.iter().skip(w_start).map(|t| t.mid).sum::<f64>() / slice_len;
@@ -319,6 +396,13 @@ pub fn evaluate_entry(
             ..Default::default()
         };
     }
+    if snap.tick_count < 10 {
+        return QuantSignal {
+            action: "HOLD".into(),
+            reason: format!("Warming up indicators ({}/10 ticks)...", snap.tick_count),
+            ..Default::default()
+        };
+    }
     if snap.spread_bps > cfg.max_spread_bps {
         return QuantSignal {
             action: "HOLD".into(),
@@ -330,42 +414,90 @@ pub fn evaluate_entry(
         };
     }
 
-    let ema_norm = (snap.ema_diff_bps / 8.0).clamp(-1.0, 1.0);
-    let basis_revert = (-snap.basis_bps / 15.0).clamp(-1.0, 1.0);
-    let z_revert = (-snap.z_score / 2.5).clamp(-1.0, 1.0);
-
-    let score = 0.36 * snap.obi
-        + 0.28 * snap.tape_delta
-        + 0.18 * ema_norm
-        + 0.10 * basis_revert
-        + 0.08 * z_revert;
-
     let style = if cfg.prefer_maker_orders {
         "MAKER"
     } else {
         "TAKER"
     };
-    let rt_fee_bps = if cfg.prefer_maker_orders {
-        maker_fee_bps * 2.0
+    // Maker entry (2 bps) + Taker exit (12 bps) = 14 bps; Taker both ways = 24 bps
+    let expected_rt_fee_bps = if cfg.prefer_maker_orders {
+        maker_fee_bps + taker_fee_bps
     } else {
         taker_fee_bps * 2.0
     };
-    let expected_net_edge = cfg.take_profit_bps - rt_fee_bps;
-    if cfg.min_net_edge_bps > 0.0 && expected_net_edge < cfg.min_net_edge_bps {
+    let expected_net_edge = cfg.take_profit_bps - expected_rt_fee_bps;
+    if expected_net_edge <= 0.0 || (cfg.min_net_edge_bps > 0.0 && expected_net_edge < cfg.min_net_edge_bps) {
+        return QuantSignal {
+            action: "HOLD".into(),
+            entry_style: style.into(),
+            reason: format!(
+                "Fee gate: TP {:.0}bps - est fee {:.0}bps = {:+.1}bps (raise TP or enable Maker)",
+                cfg.take_profit_bps, expected_rt_fee_bps, expected_net_edge
+            ),
+            ..Default::default()
+        };
+    }
+
+    let score = composite_score(
+        snap.obi,
+        snap.tape_delta,
+        snap.ema_diff_bps,
+        snap.basis_bps,
+        snap.ref_momentum_bps,
+    );
+
+    // Volatility / dead-chop gate: don't pay fees into a flat market unless there is clear oracle basis lag
+    if snap.volatility_bps < 1.2 && snap.basis_bps.abs() < 3.0 {
         return QuantSignal {
             action: "HOLD".into(),
             score,
             entry_style: style.into(),
             reason: format!(
-                "TP {:.0}bps - RT fee {:.0}bps = {:.1}bps < min edge {:.1}bps",
-                cfg.take_profit_bps, rt_fee_bps, expected_net_edge, cfg.min_net_edge_bps
+                "Dead chop filter: vol {:.1}bps too quiet (basis {:+.1}bps)",
+                snap.volatility_bps, snap.basis_bps
             ),
             ..Default::default()
         };
     }
 
     let thresh = cfg.signal_threshold.clamp(0.05, 0.80);
+
+    // Count independent directional factors agreeing (prevents single-tick noise entries!)
+    let bull_factors = (snap.ref_momentum_bps > 0.8 || snap.basis_bps < -2.0) as u8
+        + (snap.ema_diff_bps > 0.5) as u8
+        + (snap.obi > 0.15) as u8
+        + (snap.tape_delta > 0.15) as u8;
+    let bear_factors = (snap.ref_momentum_bps < -0.8 || snap.basis_bps > 2.0) as u8
+        + (snap.ema_diff_bps < -0.5) as u8
+        + (snap.obi < -0.15) as u8
+        + (snap.tape_delta < -0.15) as u8;
+
     if score >= thresh {
+        // Anti-top-buying protection!
+        if snap.rsi14 > 70.0 || snap.z_score > 1.5 || snap.basis_bps > 5.0 {
+            return QuantSignal {
+                action: "HOLD".into(),
+                score,
+                entry_style: style.into(),
+                reason: format!(
+                    "Blocked top-chase LONG (RSI {:.0}, Z {:+.1}, Basis {:+.1}bps)",
+                    snap.rsi14, snap.z_score, snap.basis_bps
+                ),
+                ..Default::default()
+            };
+        }
+        if bull_factors < 2 || snap.consec_bull_ticks < 2 {
+            return QuantSignal {
+                action: "HOLD".into(),
+                score,
+                entry_style: style.into(),
+                reason: format!(
+                    "Confirming LONG ({}/2 ticks, {}/4 factors | score {:+.2})",
+                    snap.consec_bull_ticks, bull_factors, score
+                ),
+                ..Default::default()
+            };
+        }
         let px = if style == "MAKER" {
             snap.best_bid
         } else {
@@ -378,12 +510,38 @@ pub fn evaluate_entry(
             target_price: px,
             setup_triggered: true,
             reason: format!(
-                "LONG triggered (score {:+.2} | OBI {:+.2}, Tape {:+.2}, EMA {:+.1}bps)",
-                score, snap.obi, snap.tape_delta, snap.ema_diff_bps
+                "LONG confirmed ({}/4 factors | RefMom {:+.1}bps, Basis {:+.1}bps, OBI {:+.2})",
+                bull_factors, snap.ref_momentum_bps, snap.basis_bps, snap.obi
             ),
         };
     }
+
     if score <= -thresh {
+        // Anti-bottom-shorting protection!
+        if snap.rsi14 < 30.0 || snap.z_score < -1.5 || snap.basis_bps < -5.0 {
+            return QuantSignal {
+                action: "HOLD".into(),
+                score,
+                entry_style: style.into(),
+                reason: format!(
+                    "Blocked bottom-chase SHORT (RSI {:.0}, Z {:+.1}, Basis {:+.1}bps)",
+                    snap.rsi14, snap.z_score, snap.basis_bps
+                ),
+                ..Default::default()
+            };
+        }
+        if bear_factors < 2 || snap.consec_bear_ticks < 2 {
+            return QuantSignal {
+                action: "HOLD".into(),
+                score,
+                entry_style: style.into(),
+                reason: format!(
+                    "Confirming SHORT ({}/2 ticks, {}/4 factors | score {:+.2})",
+                    snap.consec_bear_ticks, bear_factors, score
+                ),
+                ..Default::default()
+            };
+        }
         let px = if style == "MAKER" {
             snap.best_ask
         } else {
@@ -396,8 +554,8 @@ pub fn evaluate_entry(
             target_price: px,
             setup_triggered: true,
             reason: format!(
-                "SHORT triggered (score {:+.2} | OBI {:+.2}, Tape {:+.2}, EMA {:+.1}bps)",
-                score, snap.obi, snap.tape_delta, snap.ema_diff_bps
+                "SHORT confirmed ({}/4 factors | RefMom {:+.1}bps, Basis {:+.1}bps, OBI {:+.2})",
+                bear_factors, snap.ref_momentum_bps, snap.basis_bps, snap.obi
             ),
         };
     }
@@ -407,8 +565,8 @@ pub fn evaluate_entry(
         score,
         entry_style: style.into(),
         reason: format!(
-            "Waiting for |score| >= {:.2} (now {:+.2} | OBI {:+.2}, Tape {:+.2}, Basis {:+.1}bps)",
-            thresh, score, snap.obi, snap.tape_delta, snap.basis_bps
+            "Scanning (score {:+.2} / ±{:.2} | RefMom {:+.1}bps, Basis {:+.1}bps, Vol {:.1}bps)",
+            score, thresh, snap.ref_momentum_bps, snap.basis_bps, snap.volatility_bps
         ),
         ..Default::default()
     }
@@ -473,8 +631,11 @@ pub fn evaluate_position_exit(
             ),
         };
     }
+
+    // Profit-locking trailing stop: arms once trade hits >= max(16 bps, 55% of TP)
+    let trail_arm = (cfg.take_profit_bps * 0.55).max(16.0);
     if cfg.trailing_stop_bps > 0.0
-        && pos.best_favorable_bps >= cfg.trailing_stop_bps * 1.2
+        && pos.best_favorable_bps >= trail_arm
         && (pos.best_favorable_bps - pnl_bps) >= cfg.trailing_stop_bps
     {
         return ExitDecision {
@@ -483,22 +644,28 @@ pub fn evaluate_position_exit(
             use_taker: true,
             unrealized_bps: pnl_bps,
             reason: format!(
-                "Trailing stop hit (peak {:+.1} -> {:+.1} bps)",
+                "Profit-lock trailing stop (peak {:+.1} -> {:+.1} bps)",
                 pos.best_favorable_bps, pnl_bps
             ),
         };
     }
+
+    // Smart max-hold time-stop: close stalled/losing trades at max_hold_seconds; let strong winners ride on trail!
     if cfg.max_hold_seconds > 0 && pos.hold_seconds >= cfg.max_hold_seconds as f64 {
-        return ExitDecision {
-            should_exit: true,
-            exit_price: exit_px,
-            use_taker: true,
-            unrealized_bps: pnl_bps,
-            reason: format!(
-                "Max hold timer reached ({:.0}s / {}s, {:+.1} bps)",
-                pos.hold_seconds, cfg.max_hold_seconds, pnl_bps
-            ),
-        };
+        let hard_cap = (cfg.max_hold_seconds as f64) * 1.5;
+        let riding_winner = pnl_bps >= trail_arm && pos.hold_seconds < hard_cap;
+        if !riding_winner {
+            return ExitDecision {
+                should_exit: true,
+                exit_price: exit_px,
+                use_taker: true,
+                unrealized_bps: pnl_bps,
+                reason: format!(
+                    "Max hold timer reached ({:.0}s / {}s, {:+.1} bps)",
+                    pos.hold_seconds, cfg.max_hold_seconds, pnl_bps
+                ),
+            };
+        }
     }
 
     ExitDecision {
@@ -513,40 +680,63 @@ pub fn evaluate_position_exit(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kalshi::BookLevel;
+    use crate::kalshi::{BookLevel, ReferencePrice};
 
     #[test]
-    fn triggers_long_and_exact_tp_exit() {
+    fn triggers_confirmed_long_and_blocks_top_chase() {
         let cfg = Config::default();
-        let mkt = PerpMarket {
-            ticker: "KXBTCPERP".into(),
-            status: "active".into(),
-            minimum_quantity: "1.00".into(),
-            leverage_estimate: 4.5,
-            ..Default::default()
-        };
-        let ob = Orderbook {
-            ticker: "KXBTCPERP".into(),
-            bids: vec![BookLevel { price: 4.7500, qty: 500.0 }],
-            asks: vec![BookLevel { price: 4.7503, qty: 50.0 }],
-            best_bid: 4.7500,
-            best_ask: 4.7503,
-            mid_price: 4.75015,
-            spread_bps: 0.63,
-            ..Default::default()
-        };
+        let mut tracker = MicrostructureTracker::new(100);
         let trades = vec![PerpTrade {
             count: "100".into(),
             taker_side: "bid".into(),
             ..Default::default()
         }];
-        let mut tracker = MicrostructureTracker::new(100);
-        let snap = tracker.update(&mkt, &ob, &trades, 2.0, 12.0);
-        let sig = evaluate_entry(&cfg, &mkt, &snap, 2.0, 12.0);
-        assert!(sig.setup_triggered);
+
+        // Warm up 12 ticks with steady volatility and bullish oracle lead (Perp trading at discount to ref_price)
+        let mut last_snap = MicrostructureSnapshot::default();
+        let mut last_mkt = PerpMarket::default();
+        for i in 0..12 {
+            let mid = 4.7500 + if i % 2 == 0 { 0.0005 } else { 0.0018 } + (i as f64) * 0.0002;
+            let ref_px = mid + 0.0022; // Oracle ahead of Kalshi Perp -> bullish negative basis (~-4.6 bps)
+            last_mkt = PerpMarket {
+                ticker: "KXBTCPERP".into(),
+                status: "active".into(),
+                minimum_quantity: "1.00".into(),
+                leverage_estimate: 4.5,
+                reference_price: Some(ReferencePrice {
+                    price: format!("{:.4}", ref_px),
+                    ts_ms: 1730000000000 + i * 300,
+                }),
+                ..Default::default()
+            };
+            let ob = Orderbook {
+                ticker: "KXBTCPERP".into(),
+                bids: vec![BookLevel { price: mid - 0.0001, qty: 400.0 }],
+                asks: vec![BookLevel { price: mid + 0.0001, qty: 80.0 }],
+                best_bid: mid - 0.0001,
+                best_ask: mid + 0.0001,
+                mid_price: mid,
+                spread_bps: 0.42,
+                ..Default::default()
+            };
+            last_snap = tracker.update(&last_mkt, &ob, &trades, 2.0, 12.0);
+        }
+
+        // Force neutral RSI/Z so we test clean confluence trigger
+        last_snap.rsi14 = 55.0;
+        last_snap.z_score = 0.5;
+        let sig = evaluate_entry(&cfg, &last_mkt, &last_snap, 2.0, 12.0);
+        assert!(sig.setup_triggered, "expected confirmed LONG, got: {}", sig.reason);
         assert_eq!(sig.action, "LONG");
 
-        // Verify TP hit on exact take_profit_bps move
+        // Now verify anti-top-buying protection blocks overbought LONG!
+        let mut overbought = last_snap.clone();
+        overbought.rsi14 = 78.0;
+        let blocked = evaluate_entry(&cfg, &last_mkt, &overbought, 2.0, 12.0);
+        assert!(!blocked.setup_triggered);
+        assert!(blocked.reason.contains("Blocked top-chase"));
+
+        // Verify exact TP hit
         let tp_mult = 1.0 + cfg.take_profit_bps / 10_000.0;
         let tp_snap = MicrostructureSnapshot {
             best_bid: 4.7500 * tp_mult,
@@ -561,7 +751,7 @@ mod tests {
                 side: "LONG".into(),
                 qty: 2.0,
                 entry_price: 4.7500,
-                best_favorable_bps: 25.0,
+                best_favorable_bps: cfg.take_profit_bps,
                 hold_seconds: 10.0,
             },
         );

@@ -752,17 +752,17 @@ impl ScalperApp {
                     });
                 });
 
-                // 1-Click Speed Presets
+                // 1-Click Strategy Presets
                 ui.add_space(3.0);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Speed:").small().color(TEXT_MUTED));
-                    if ui.small_button("⚡ Turbo").on_hover_text("200ms loop, Taker IOC, 30s hold").clicked() {
-                        self.engine.apply_speed_preset(SpeedPreset::Turbo);
-                    }
-                    if ui.small_button("🚀 Fast").on_hover_text("350ms loop, Taker IOC, 60s hold").clicked() {
+                    ui.label(RichText::new("Preset:").small().color(TEXT_MUTED));
+                    if ui.small_button("🎯 Sniper").on_hover_text("Recommended: Maker entry (14bps RT fee), TP +32 / SL -22 bps, 150s hold").clicked() {
                         self.engine.apply_speed_preset(SpeedPreset::Fast);
                     }
-                    if ui.small_button("⚖ Balanced").on_hover_text("750ms loop, Maker-first, 3m hold").clicked() {
+                    if ui.small_button("⚡ Turbo").on_hover_text("Instant Taker IOC (24bps RT fee), TP +42 / SL -28 bps, 120s hold").clicked() {
+                        self.engine.apply_speed_preset(SpeedPreset::Turbo);
+                    }
+                    if ui.small_button("⚖ Swing").on_hover_text("Selective Maker entry, TP +50 / SL -28 bps, 4m hold").clicked() {
                         self.engine.apply_speed_preset(SpeedPreset::Balanced);
                     }
                 });
@@ -1093,10 +1093,12 @@ impl ScalperApp {
                         let s = &snap.last_snap;
                         let q = &snap.last_quant;
                         ui.horizontal_wrapped(|ui| {
-                            metric_inline(ui, "OBI", &format!("{:+.2}", s.obi), if s.obi > 0.1 { GREEN } else if s.obi < -0.1 { RED } else { TEXT_PRI });
-                            metric_inline(ui, "TAPE", &format!("{:+.2}", s.tape_delta), if s.tape_delta > 0.1 { GREEN } else if s.tape_delta < -0.1 { RED } else { TEXT_PRI });
+                            metric_inline(ui, "REF", &format!("{:+.1}bps", s.ref_momentum_bps), if s.ref_momentum_bps > 0.5 { GREEN } else if s.ref_momentum_bps < -0.5 { RED } else { TEXT_PRI });
                             metric_inline(ui, "BASIS", &format!("{:+.1}bps", s.basis_bps), CYAN);
-                            metric_inline(ui, "RSI14", &format!("{:.1}", s.rsi14), TEXT_PRI);
+                            metric_inline(ui, "OBI", &format!("{:+.2}", s.obi), if s.obi > 0.15 { GREEN } else if s.obi < -0.15 { RED } else { TEXT_PRI });
+                            metric_inline(ui, "TAPE", &format!("{:+.2}", s.tape_delta), if s.tape_delta > 0.15 { GREEN } else if s.tape_delta < -0.15 { RED } else { TEXT_PRI });
+                            metric_inline(ui, "RSI", &format!("{:.0}", s.rsi14), if s.rsi14 > 70.0 { RED } else if s.rsi14 < 30.0 { GREEN } else { TEXT_PRI });
+                            metric_inline(ui, "VOL", &format!("{:.1}bps", s.volatility_bps), TEXT_MUTED);
                             metric_inline(ui, "FEES(M/T)", &format!("{:.0}/{:.0}bps", s.maker_rt_fee_bps, s.taker_rt_fee_bps), AMBER);
                             let q_col = if q.action == "LONG" { GREEN } else if q.action == "SHORT" { RED } else { TEXT_MUTED };
                             metric_inline(ui, "QUANT", &format!("{} ({:+.2})", q.action, q.score), q_col);
@@ -1115,7 +1117,7 @@ impl ScalperApp {
                                     .strong()
                                     .color(RED),
                                 );
-                                if ui.small_button("Fix (🚀 Fast)").clicked() {
+                                if ui.small_button("Fix (🎯 Sniper)").clicked() {
                                     self.engine.apply_speed_preset(SpeedPreset::Fast);
                                 }
                             }
