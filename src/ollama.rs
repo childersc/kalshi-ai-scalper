@@ -136,11 +136,18 @@ impl Client {
             p.mid_price, p.default_tp_bps, p.default_sl_bps
         );
 
-        let body = serde_json::json!({
+        let lower_model = model.to_lowercase();
+        let is_thinking_family = lower_model.contains("qwen3")
+            || lower_model.contains("deepseek")
+            || lower_model.contains("qwq")
+            || lower_model.contains("gemma4")
+            || lower_model.contains("r1");
+
+        // Do NOT force `format: "json"` (known to stall llama.cpp GBNF grammar on some Ollama builds).
+        // Our parse_decision_json() cleanly extracts the JSON object directly from normal completion text.
+        let mut body = serde_json::json!({
             "model": model,
             "stream": false,
-            "think": false,
-            "format": "json",
             "keep_alive": "10m",
             "options": {
                 "temperature": temperature,
@@ -150,7 +157,7 @@ impl Client {
             "messages": [
                 {
                     "role": "system",
-                    "content": "Fast Kalshi Perps scalper. Output strict compact JSON only. LONG/SHORT only when OBI/tape/EMA align cleanly; HOLD if choppy; EXIT if open position reverses."
+                    "content": "Fast Kalshi Perps scalper. Reply with ONLY a single compact JSON object, no markdown or extra text."
                 },
                 {
                     "role": "user",
@@ -158,21 +165,32 @@ impl Client {
                 }
             ]
         });
+        if is_thinking_family {
+            body["think"] = serde_json::Value::Bool(false);
+        }
 
         let url = format!("{}/api/chat", self.base_url);
-        let resp = self.http.post(&url).json(&body).send().await.map_err(|e| {
-            if e.is_timeout() {
-                anyhow!(
-                    "timed out after {}s waiting for '{}' (model loading into VRAM or too large — try a smaller model like qwen2.5:3b or increase Timeout in Settings)",
-                    self.timeout_sec,
-                    model
-                )
-            } else if e.is_connect() {
-                anyhow!("connection refused at {} (is Ollama running?)", self.base_url)
-            } else {
-                anyhow!("request error: {:#}", e)
+        let resp = match self.http.post(&url).json(&body).send().await {
+            Ok(r) => r,
+            Err(e) => {
+                if e.is_timeout() {
+                    let ps_hint = self.running_models_hint().await;
+                    return Err(anyhow!(
+                        "timed out after {}s waiting for '{}'{} — try restarting Ollama from the Windows system tray (Quit & reopen), or use Quant Only",
+                        self.timeout_sec,
+                        model,
+                        ps_hint
+                    ));
+                } else if e.is_connect() {
+                    return Err(anyhow!(
+                        "connection refused at {} (is Ollama running?)",
+                        self.base_url
+                    ));
+                } else {
+                    return Err(anyhow!("request error: {:#}", e));
+                }
             }
-        })?;
+        };
         if !resp.status().is_success() {
             let status = resp.status().as_u16();
             let text = resp.text().await.unwrap_or_default();
@@ -195,6 +213,36 @@ impl Client {
         dec.latency_ms = start.elapsed().as_millis() as u64;
         dec.timestamp = Utc::now();
         Ok(dec)
+    }
+
+    async fn running_models_hint(&self) -> String {
+        let url = format!("{}/api/ps", self.base_url);
+        let Ok(resp) = self.http.get(&url).timeout(Duration::from_secs(2)).send().await else {
+            return String::new();
+        };
+        let Ok(v) = resp.json::<serde_json::Value>().await else {
+            return String::new();
+        };
+        let Some(arr) = v.get("models").and_then(|m| m.as_array()) else {
+            return String::new();
+        };
+        if arr.is_empty() {
+            return " (Ollama /api/ps shows 0 models loaded — runner may be wedged)".into();
+        }
+        let names: Vec<String> = arr
+            .iter()
+            .filter_map(|m| {
+                let n = m.get("name").and_then(|x| x.as_str())?;
+                let sz = m.get("size").and_then(|x| x.as_u64()).unwrap_or(0) as f64 / 1_073_741_824.0;
+                let vram = m.get("size_vram").and_then(|x| x.as_u64()).unwrap_or(0) as f64 / 1_073_741_824.0;
+                Some(format!("{} ({:.1}GB VRAM/{:.1}GB)", n, vram, sz))
+            })
+            .collect();
+        if names.is_empty() {
+            String::new()
+        } else {
+            format!(" [loaded: {}]", names.join(", "))
+        }
     }
 
     pub async fn pull_model(&self, model: &str) -> Result<()> {

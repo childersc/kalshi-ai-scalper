@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-pub const APP_VERSION: &str = "3.1.0";
+pub const APP_VERSION: &str = "3.1.1";
 
 #[derive(Debug, Clone)]
 pub struct LogEntry {
@@ -1199,10 +1199,7 @@ impl Engine {
                         if is_timeout {
                             g.ollama_connected = true;
                             g.ollama_timed_out = true;
-                            g.last_ollama_error = format!(
-                                "Model '{}' timed out after {}s — 12B/vision models are too heavy for sub-second scalping. Click '⬇ Install qwen2.5:3b' below or use Quant Only.",
-                                cfg.ollama_model, oc.timeout_sec
-                            );
+                            g.last_ollama_error = msg.clone();
                         } else {
                             g.ollama_connected = false;
                             g.ollama_timed_out = false;
