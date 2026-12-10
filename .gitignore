@@ -1,0 +1,10 @@
+dist/
+data/
+*.exe
+*.exe.old
+*.exe.new
+*.log
+*.tmp
+config.json
+perps_ledger.json
+ledger.json
