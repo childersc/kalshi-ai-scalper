@@ -126,13 +126,12 @@ impl Client {
         };
 
         let user_prompt = format!(
-            "PERP:{}({}) {:.1}x bid={:.4} ask={:.4} sp={:.1}bps basis={:+.1}bps\n\
-             SIG:OBI={:+.2} tape={:+.2} ema={:+.1}bps rsi={:.0} z={:+.2} rtFee={:.0}bps\n\
-             QUANT:{}({:+.2}) TP={:.0} SL={:.0} | {}\n\
-             Return JSON ONLY: {{\"action\":\"HOLD|SHORT|LONG|EXIT\",\"confidence\":0.0-1.0,\"entry_style\":\"MAKER|TAKER\",\"target_price\":{:.4},\"take_profit_bps\":{:.0},\"stop_loss_bps\":{:.0},\"reasoning\":\"<=10 words\"}}",
-            p.ticker, p.asset_class, p.leverage, p.best_bid, p.best_ask, p.spread_bps, p.basis_bps,
-            p.obi, p.tape_delta, p.ema_diff_bps, p.rsi14, p.z_score, p.taker_rt_fee_bps,
-            p.quant_suggestion, p.quant_score, p.default_tp_bps, p.default_sl_bps, pos_line,
+            "PERP:{} bid={:.4} ask={:.4} sp={:.1}bps\n\
+             OBI={:+.2} tape={:+.2} ema={:+.1}bps rsi={:.0} quant={}({:+.2}) | {}\n\
+             Reply with JSON ONLY: {{\"action\":\"<LONG or SHORT or HOLD or EXIT>\",\"confidence\":0.75,\"entry_style\":\"MAKER\",\"target_price\":{:.4},\"take_profit_bps\":{:.0},\"stop_loss_bps\":{:.0},\"reasoning\":\"5 words\"}}",
+            p.ticker, p.best_bid, p.best_ask, p.spread_bps,
+            p.obi, p.tape_delta, p.ema_diff_bps, p.rsi14,
+            p.quant_suggestion, p.quant_score, pos_line,
             p.mid_price, p.default_tp_bps, p.default_sl_bps
         );
 
@@ -157,7 +156,12 @@ impl Client {
             "messages": [
                 {
                     "role": "system",
-                    "content": "Unbiased Kalshi Perps scalper. Reply with ONLY one compact JSON object. Default to HOLD when signals conflict. Call SHORT when OBI/tape/EMA are negative; call LONG only when positive; call EXIT if an open trade reverses."
+                    "content": "You are a Kalshi Perps scalper. Output ONLY one JSON object.\n\
+                                Rules:\n\
+                                1) If OBI > +0.15 and tape > +0.10 (bullish flow): action=\"LONG\", confidence=0.72..0.90.\n\
+                                2) If OBI < -0.15 and tape < -0.10 (bearish flow): action=\"SHORT\", confidence=0.72..0.90.\n\
+                                3) If OBI and tape strongly disagree or are near 0: action=\"HOLD\", confidence=0.35..0.50.\n\
+                                4) If POS is open and flow reversed strongly against POS: action=\"EXIT\", confidence=0.75."
                 },
                 {
                     "role": "user",

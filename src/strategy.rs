@@ -269,24 +269,14 @@ fn composite_score(
     obi: f64,
     tape_delta: f64,
     ema_diff_bps: f64,
-    basis_bps: f64,
+    _basis_bps: f64,
     ref_momentum_bps: f64,
 ) -> f64 {
-    let ema_norm = (ema_diff_bps / 5.0).clamp(-1.0, 1.0);
-    let ref_mom_norm = (ref_momentum_bps / 4.0).clamp(-1.0, 1.0);
-    // Only apply basis mean-reversion when Perp diverges meaningfully (> 3 bps) from oracle;
-    // small ±1-3 bps drift during a breakout should NOT fight strong OBI/EMA/oracle momentum!
-    let basis_edge = if basis_bps.abs() > 3.0 {
-        (-basis_bps / 10.0).clamp(-1.0, 1.0)
-    } else {
-        0.0
-    };
+    let ema_norm = (ema_diff_bps / 4.0).clamp(-1.0, 1.0);
+    let ref_mom_norm = (ref_momentum_bps / 3.0).clamp(-1.0, 1.0);
 
-    0.26 * ref_mom_norm
-        + 0.24 * ema_norm
-        + 0.22 * obi
-        + 0.16 * tape_delta
-        + 0.12 * basis_edge
+    // Pure directional confluence (immune to persistent Perps funding basis discounts like -6bps on KXBTCPERP!)
+    0.30 * obi + 0.28 * tape_delta + 0.24 * ema_norm + 0.18 * ref_mom_norm
 }
 
 fn compute_window_stats(ticks: &VecDeque<PriceTick>) -> (f64, f64, f64) {
@@ -478,7 +468,7 @@ pub fn evaluate_entry(
 
     if score >= thresh {
         // Block only true blow-off exhaustion tops (not normal breakout momentum!)
-        if snap.rsi14 > 84.0 || snap.z_score > 2.8 || snap.basis_bps > 10.0 {
+        if snap.rsi14 > 84.0 || snap.z_score > 2.8 || snap.basis_bps > 25.0 {
             return QuantSignal {
                 action: "HOLD".into(),
                 score,
@@ -521,7 +511,7 @@ pub fn evaluate_entry(
     }
 
     if score <= -thresh {
-        if snap.rsi14 < 16.0 || snap.z_score < -2.8 || snap.basis_bps < -10.0 {
+        if snap.rsi14 < 16.0 || snap.z_score < -2.8 || snap.basis_bps < -25.0 {
             return QuantSignal {
                 action: "HOLD".into(),
                 score,
