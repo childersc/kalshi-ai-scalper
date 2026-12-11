@@ -8,6 +8,7 @@ mod ollama;
 mod strategy;
 mod ui;
 mod updater;
+mod voice;
 
 use config::ConfigStore;
 use engine::{Engine, APP_VERSION};
@@ -41,7 +42,8 @@ fn main() -> eframe::Result<()> {
         .build()
         .expect("failed to start tokio runtime");
 
-    let eng = Engine::new(cfg_store, ledger);
+    let voice = voice::VoiceEngine::spawn(rt.handle(), &data_dir);
+    let eng = Engine::new(cfg_store, ledger, Some(voice));
     eng.spawn_background_tasks(rt.handle());
 
     let native_options = eframe::NativeOptions {

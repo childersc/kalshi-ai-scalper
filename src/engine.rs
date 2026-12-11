@@ -9,6 +9,7 @@ use crate::strategy::{
     self, ActivePositionView, MicrostructureSnapshot, MicrostructureTracker, PriceTick, QuantSignal,
 };
 use crate::updater::{self, UpdateInfo};
+use crate::voice::{self, VoiceEngine};
 use anyhow::{anyhow, Result};
 use chrono::{DateTime, Utc};
 use std::collections::HashMap;
@@ -16,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-pub const APP_VERSION: &str = "3.3.1";
+pub const APP_VERSION: &str = "3.4.0";
 
 #[derive(Debug, Clone)]
 pub struct LogEntry {
@@ -147,6 +148,7 @@ struct EngineInner {
     pending_orders: HashMap<String, PendingOrder>,
     tp_orders: HashMap<String, RestingTPOrder>,
     last_fill_poll: Option<Instant>,
+    last_voice_signal_at: Option<Instant>,
     logs: Vec<LogEntry>,
     update_info: Option<UpdateInfo>,
     toast_message: Option<(String, bool, DateTime<Utc>)>,
@@ -156,6 +158,7 @@ struct EngineInner {
 pub struct Engine {
     pub cfg_store: ConfigStore,
     pub ledger: Ledger,
+    voice: Option<VoiceEngine>,
     inner: Arc<RwLock<EngineInner>>,
     snapshot: Arc<RwLock<Arc<AppSnapshot>>>,
     ai_thinking: Arc<AtomicBool>,
@@ -164,7 +167,7 @@ pub struct Engine {
 }
 
 impl Engine {
-    pub fn new(cfg_store: ConfigStore, ledger: Ledger) -> Self {
+    pub fn new(cfg_store: ConfigStore, ledger: Ledger, voice: Option<VoiceEngine>) -> Self {
         let cfg = cfg_store.get();
         let (kc, auth_ok, algo) = build_kalshi_client(&cfg);
         let oc = OllamaClient::new(&cfg.ollama_url, cfg.ollama_timeout_sec);
@@ -207,6 +210,7 @@ impl Engine {
             pending_orders: HashMap::new(),
             tp_orders: HashMap::new(),
             last_fill_poll: None,
+            last_voice_signal_at: None,
             logs: Vec::new(),
             update_info: None,
             toast_message: None,
@@ -215,6 +219,7 @@ impl Engine {
         let eng = Self {
             cfg_store,
             ledger,
+            voice,
             inner: Arc::new(RwLock::new(inner)),
             snapshot: Arc::new(RwLock::new(Arc::new(AppSnapshot::default()))),
             ai_thinking: Arc::new(AtomicBool::new(false)),
@@ -230,6 +235,73 @@ impl Engine {
         );
         eng.publish_snapshot();
         eng
+    }
+
+    pub fn speak_alert(&self, text: impl Into<String>) {
+        let cfg = self.cfg_store.get();
+        if !cfg.voice_enabled {
+            return;
+        }
+        if let Some(v) = &self.voice {
+            v.speak(text, cfg.voice_name, cfg.voice_volume);
+        }
+    }
+
+    pub fn test_voice(&self) {
+        let cfg = self.cfg_store.get();
+        if let Some(v) = &self.voice {
+            v.speak(
+                "Kalshi Perps AI Scalper neural voice alerts are online and ready.",
+                cfg.voice_name,
+                cfg.voice_volume,
+            );
+        }
+    }
+
+    fn speak_trade_open(&self, side: &str, ticker: &str, is_maker: bool) {
+        let dir = if side.eq_ignore_ascii_case("LONG") {
+            "Long"
+        } else {
+            "Short"
+        };
+        let style = if is_maker { "maker" } else { "market" };
+        self.speak_alert(format!(
+            "{} {} {} filled.",
+            dir,
+            voice::spoken_ticker(ticker),
+            style
+        ));
+    }
+
+    fn speak_trade_close(&self, ticker: &str, reason: &str, net_pnl: f64) {
+        let inst = voice::spoken_ticker(ticker);
+        let r_low = reason.to_lowercase();
+        let prefix = if r_low.contains("stop loss") || r_low.contains("stop-loss") {
+            "Stop loss hit"
+        } else if r_low.contains("take profit") || r_low.contains("maker tp") {
+            "Take profit hit"
+        } else if r_low.contains("trailing") {
+            "Trailing stop hit"
+        } else {
+            "Trade closed"
+        };
+        let abs_pnl = net_pnl.abs();
+        let amount = if abs_pnl < 0.005 {
+            "break even".to_string()
+        } else if abs_pnl < 1.0 {
+            let cents = (abs_pnl * 100.0).round() as i64;
+            format!("{} cents", cents)
+        } else {
+            format!("{:.2} dollars", abs_pnl)
+        };
+        let outcome = if net_pnl > 0.004 {
+            format!("win, plus {}", amount)
+        } else if net_pnl < -0.004 {
+            format!("loss, minus {}", amount)
+        } else {
+            "break even".to_string()
+        };
+        self.speak_alert(format!("{} on {}, {}.", prefix, inst, outcome));
     }
 
     pub fn snapshot(&self) -> Arc<AppSnapshot> {
@@ -402,9 +474,23 @@ impl Engine {
 
     pub async fn check_updates(&self) -> Result<UpdateInfo> {
         let info = updater::check_latest(APP_VERSION).await?;
+        let was_already_known = self
+            .inner
+            .read()
+            .unwrap()
+            .update_info
+            .as_ref()
+            .map(|u| u.latest_version == info.latest_version && u.update_available)
+            .unwrap_or(false);
         {
             let mut g = self.inner.write().unwrap();
             g.update_info = Some(info.clone());
+        }
+        if info.update_available && !was_already_known {
+            self.speak_alert(format!(
+                "Update version {} is available.",
+                info.latest_version.trim_start_matches('v')
+            ));
         }
         self.publish_snapshot();
         Ok(info)
@@ -600,12 +686,17 @@ impl Engine {
             self.add_log("INFO", "Automated trading paused (live feed still running).");
         } else {
             self.add_log("WARN", format!("Bot halted: {}", reason));
+            let r_low = reason.to_lowercase();
+            if r_low.contains("loss") || r_low.contains("circuit") || r_low.contains("limit") {
+                self.speak_alert(format!("Risk guard halt. {}", reason));
+            }
         }
         self.publish_snapshot();
     }
 
     pub async fn emergency_kill_switch(&self, flatten: bool) -> Result<()> {
         self.stop_bot("EMERGENCY KILL SWITCH");
+        self.speak_alert("Emergency kill switch activated. Cancelling all orders.");
         let cfg = self.cfg_store.get();
         {
             let mut g = self.inner.write().unwrap();
@@ -1272,6 +1363,33 @@ impl Engine {
                 ),
             );
 
+            if (dec.action == "LONG" || dec.action == "SHORT") && dec.confidence >= 0.72 {
+                let should_announce = {
+                    let mut g = eng.inner.write().unwrap();
+                    let ok = g
+                        .last_voice_signal_at
+                        .map(|t| t.elapsed() >= Duration::from_secs(45))
+                        .unwrap_or(true);
+                    if ok {
+                        g.last_voice_signal_at = Some(Instant::now());
+                    }
+                    ok
+                };
+                if should_announce {
+                    let dir = if dec.action == "LONG" { "long" } else { "short" };
+                    let inst = latest_mkt
+                        .as_ref()
+                        .map(|m| voice::spoken_ticker(&m.ticker))
+                        .unwrap_or_else(|| "Perp".to_string());
+                    eng.speak_alert(format!(
+                        "High confidence AI {} signal on {}, {} percent.",
+                        dir,
+                        inst,
+                        (dec.confidence * 100.0).round() as i64
+                    ));
+                }
+            }
+
             if !allow_execute || !still_running {
                 eng.publish_snapshot();
                 return;
@@ -1480,6 +1598,7 @@ impl Engine {
                         side, qty, mkt.ticker, price, margin_req, eff_lev, fee
                     ),
                 );
+                self.speak_trade_open(side, &mkt.ticker, false);
                 self.place_maker_tp_order(cfg, Some(mkt), &opened).await;
             }
             self.inner.write().unwrap().last_entry_at = Some(Instant::now());
@@ -1566,6 +1685,7 @@ impl Engine {
                 ),
             );
             // Immediately post resting Maker Take-Profit (2 bps fee instead of 12 bps!)
+            self.speak_trade_open(side, &mkt.ticker, is_maker);
             self.place_maker_tp_order(cfg, Some(mkt), &opened).await;
         }
         if rem_qty > 0.0 && is_maker {
@@ -1652,6 +1772,7 @@ impl Engine {
                     pos.side, closed.qty, pos.ticker, price, closed.move_bps, closed.result, closed.net_pnl_usd, reason
                 ),
             );
+            self.speak_trade_close(&pos.ticker, reason, closed.net_pnl_usd);
             return Ok(());
         }
 
@@ -1767,6 +1888,7 @@ impl Engine {
                 reason
             ),
         );
+        self.speak_trade_close(&pos.ticker, reason, closed.net_pnl_usd);
         Ok(())
     }
 
@@ -1930,6 +2052,7 @@ impl Engine {
                                 closed.side, closed.qty, closed.ticker, tp.price, closed.move_bps, closed.net_pnl_usd
                             ),
                         );
+                        self.speak_trade_close(&closed.ticker, "Maker TP hit", closed.net_pnl_usd);
                     }
                 }
             } else if should_poll_fills {
@@ -1985,6 +2108,7 @@ impl Engine {
                                     closed.net_pnl_usd
                                 ),
                             );
+                            self.speak_trade_close(&closed.ticker, "Maker TP filled", closed.net_pnl_usd);
                         }
                     }
                 }
@@ -2033,6 +2157,7 @@ impl Engine {
                     }) {
                         self.inner.write().unwrap().pending_orders.remove(&po.order_id);
                         self.add_log("TRADE", format!("[PAPER] MAKER FILLED (2 bps) {} {:.2} {} @ ${:.4}", po.side, po.qty, po.ticker, po.price));
+                        self.speak_trade_open(&po.side, &po.ticker, true);
                         self.place_maker_tp_order(cfg, active_mkt.as_ref(), &opened).await;
                     }
                 } else if now > po.expires_at {
@@ -2103,6 +2228,7 @@ impl Engine {
                                 fee
                             ),
                         );
+                        self.speak_trade_open(&po.side, &po.ticker, true);
                         self.place_maker_tp_order(cfg, active_mkt.as_ref(), &opened).await;
                     }
                 } else if expired {

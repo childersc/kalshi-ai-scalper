@@ -129,6 +129,11 @@ pub struct Config {
     pub max_leverage: f64,
     pub max_daily_loss_usd: f64,
     pub max_consecutive_losses: usize,
+
+    // Neural AI Voice Alerts (Edge Neural TTS)
+    pub voice_enabled: bool,
+    pub voice_name: String,
+    pub voice_volume: f32,
 }
 
 impl Default for Config {
@@ -173,6 +178,10 @@ impl Default for Config {
             max_leverage: 3.0,
             max_daily_loss_usd: 2.5,
             max_consecutive_losses: 4,
+
+            voice_enabled: true,
+            voice_name: "en-US-ChristopherNeural".to_string(),
+            voice_volume: 0.85,
         }
     }
 }
@@ -248,6 +257,10 @@ impl Config {
         if self.maker_order_ttl_sec < 2 {
             self.maker_order_ttl_sec = 12;
         }
+        if self.voice_name.trim().is_empty() {
+            self.voice_name = "en-US-ChristopherNeural".to_string();
+        }
+        self.voice_volume = self.voice_volume.clamp(0.1, 1.5);
     }
 
     pub fn effective_base_url(&self) -> &str {

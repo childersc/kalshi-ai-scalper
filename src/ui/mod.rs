@@ -241,6 +241,32 @@ impl ScalperApp {
                             self.show_settings = true;
                         }
 
+                        let voice_on = snap.config.voice_enabled;
+                        let voice_btn = egui::Button::new(
+                            RichText::new(if voice_on { "🔊" } else { "🔇" })
+                                .color(if voice_on { CYAN } else { TEXT_MUTED }),
+                        );
+                        if ui
+                            .add(voice_btn)
+                            .on_hover_text(if voice_on {
+                                "Neural AI Voice Alerts ON — Click to mute"
+                            } else {
+                                "Neural AI Voice Alerts MUTED — Click to unmute"
+                            })
+                            .clicked()
+                        {
+                            let _ = self.engine.cfg_store.update(|c| c.voice_enabled = !c.voice_enabled);
+                            self.engine.reload_clients();
+                            self.engine.set_toast(
+                                if !voice_on {
+                                    "Neural AI Voice Alerts enabled"
+                                } else {
+                                    "Neural AI Voice Alerts muted"
+                                },
+                                false,
+                            );
+                        }
+
                         if let Some(ref upd) = snap.update_info {
                             if upd.update_available {
                                 let btn = egui::Button::new(
@@ -1546,6 +1572,46 @@ impl ScalperApp {
                                 .small()
                                 .color(if u.update_available { GREEN } else { TEXT_MUTED }),
                             );
+                        }
+                    });
+
+                    ui.separator();
+                    ui.heading("5. Neural AI Voice Alerts (Edge Neural TTS)");
+                    ui.checkbox(
+                        &mut self.settings_draft.voice_enabled,
+                        "Enable Neural AI Voice Alerts (Trade opens, Win/Loss P&L, Stop-Loss/Kill Switch, High-Conf AI & Updates)",
+                    );
+                    ui.horizontal(|ui| {
+                        ui.label("Neural Voice:");
+                        let current_label = crate::voice::AVAILABLE_VOICES
+                            .iter()
+                            .find(|(id, _)| *id == self.settings_draft.voice_name)
+                            .map(|(_, lbl)| *lbl)
+                            .unwrap_or(self.settings_draft.voice_name.as_str());
+                        egui::ComboBox::from_id_salt("neural_voice_select")
+                            .selected_text(current_label)
+                            .width(260.0)
+                            .show_ui(ui, |ui| {
+                                for (id, label) in crate::voice::AVAILABLE_VOICES {
+                                    ui.selectable_value(
+                                        &mut self.settings_draft.voice_name,
+                                        (*id).to_string(),
+                                        *label,
+                                    );
+                                }
+                            });
+                        ui.label("Vol:");
+                        ui.add(
+                            egui::Slider::new(&mut self.settings_draft.voice_volume, 0.1..=1.2)
+                                .fixed_decimals(2),
+                        );
+                        if ui.button("🔊 Test Voice").clicked() {
+                            let _ = self.engine.cfg_store.update(|c| {
+                                c.voice_name = self.settings_draft.voice_name.clone();
+                                c.voice_volume = self.settings_draft.voice_volume;
+                            });
+                            self.engine.test_voice();
+                            self.engine.set_toast("Playing Neural AI Voice test...", false);
                         }
                     });
                 });
