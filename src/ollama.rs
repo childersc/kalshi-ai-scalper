@@ -25,6 +25,7 @@ pub struct Decision {
 }
 
 #[derive(Debug, Clone, Default)]
+#[allow(dead_code)]
 pub struct PromptContext {
     pub ticker: String,
     pub asset_class: String,
@@ -37,6 +38,9 @@ pub struct PromptContext {
     pub obi: f64,
     pub tape_delta: f64,
     pub ema_diff_bps: f64,
+    pub macro_trend: String,
+    pub macro_trend_bps: f64,
+    pub allowed_bias: String,
     pub rsi14: f64,
     pub z_score: f64,
     pub taker_rt_fee_bps: f64,
@@ -126,10 +130,10 @@ impl Client {
         };
 
         let user_prompt = format!(
-            "PERP:{} bid={:.4} ask={:.4} sp={:.1}bps\n\
+            "PERP:{} bid={:.4} ask={:.4} sp={:.1}bps | MACRO_TREND:{}({:+.1}bps) | BIAS:{}\n\
              OBI={:+.2} tape={:+.2} ema={:+.1}bps rsi={:.0} quant={}({:+.2}) | {}\n\
              Reply with JSON ONLY: {{\"action\":\"<LONG or SHORT or HOLD or EXIT>\",\"confidence\":0.75,\"entry_style\":\"MAKER\",\"target_price\":{:.4},\"take_profit_bps\":{:.0},\"stop_loss_bps\":{:.0},\"reasoning\":\"5 words\"}}",
-            p.ticker, p.best_bid, p.best_ask, p.spread_bps,
+            p.ticker, p.best_bid, p.best_ask, p.spread_bps, p.macro_trend, p.macro_trend_bps, p.allowed_bias,
             p.obi, p.tape_delta, p.ema_diff_bps, p.rsi14,
             p.quant_suggestion, p.quant_score, pos_line,
             p.mid_price, p.default_tp_bps, p.default_sl_bps
@@ -158,10 +162,11 @@ impl Client {
                     "role": "system",
                     "content": "You are a Kalshi Perps scalper. Output ONLY one JSON object.\n\
                                 Rules:\n\
-                                1) If OBI > +0.15 and tape > +0.10 (bullish flow): action=\"LONG\", confidence=0.72..0.90.\n\
-                                2) If OBI < -0.15 and tape < -0.10 (bearish flow): action=\"SHORT\", confidence=0.72..0.90.\n\
-                                3) If OBI and tape strongly disagree or are near 0: action=\"HOLD\", confidence=0.35..0.50.\n\
-                                4) If POS is open and flow reversed strongly against POS: action=\"EXIT\", confidence=0.75."
+                                1) RESPECT MACRO_TREND and BIAS: NEVER output LONG if MACRO_TREND is BEAR or BIAS is Short Only. NEVER output SHORT if MACRO_TREND is BULL or BIAS is Long Only.\n\
+                                2) If OBI > +0.15 and tape > +0.10 (and LONG is allowed): action=\"LONG\", confidence=0.72..0.90.\n\
+                                3) If OBI < -0.15 and tape < -0.10 (and SHORT is allowed): action=\"SHORT\", confidence=0.72..0.90.\n\
+                                4) Otherwise: action=\"HOLD\", confidence=0.35..0.50.\n\
+                                5) If POS is open and flow reversed strongly against POS: action=\"EXIT\", confidence=0.75."
                 },
                 {
                     "role": "user",

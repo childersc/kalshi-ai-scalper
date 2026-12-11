@@ -54,6 +54,35 @@ impl StrategyMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DirectionBias {
+    #[serde(rename = "AUTO_TREND")]
+    AutoTrend,
+    #[serde(rename = "BOTH")]
+    Both,
+    #[serde(rename = "LONG_ONLY")]
+    LongOnly,
+    #[serde(rename = "SHORT_ONLY")]
+    ShortOnly,
+}
+
+impl Default for DirectionBias {
+    fn default() -> Self {
+        Self::AutoTrend
+    }
+}
+
+impl DirectionBias {
+    pub fn short_label(&self) -> &'static str {
+        match self {
+            Self::AutoTrend => "Auto Trend",
+            Self::Both => "Both",
+            Self::LongOnly => "Long Only",
+            Self::ShortOnly => "Short Only",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -79,6 +108,7 @@ pub struct Config {
 
     // Perps Scalping Strategy Parameters (bps)
     pub strategy_mode: StrategyMode,
+    pub direction_bias: DirectionBias,
     pub signal_threshold: f64,
     pub prefer_maker_orders: bool,
     pub maker_order_ttl_sec: u64,
@@ -123,6 +153,7 @@ impl Default for Config {
             poll_interval_ms: 300,
 
             strategy_mode: StrategyMode::HybridAI,
+            direction_bias: DirectionBias::AutoTrend,
             signal_threshold: 0.20,
             prefer_maker_orders: true,
             maker_order_ttl_sec: 12,

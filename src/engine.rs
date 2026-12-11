@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-pub const APP_VERSION: &str = "3.2.1";
+pub const APP_VERSION: &str = "3.3.0";
 
 #[derive(Debug, Clone)]
 pub struct LogEntry {
@@ -1191,6 +1191,9 @@ impl Engine {
             obi: snap.obi,
             tape_delta: snap.tape_delta,
             ema_diff_bps: snap.ema_diff_bps,
+            macro_trend: if snap.macro_trend.is_empty() { "FLAT".into() } else { snap.macro_trend.clone() },
+            macro_trend_bps: snap.macro_trend_bps,
+            allowed_bias: cfg.direction_bias.short_label().to_string(),
             rsi14: snap.rsi14,
             z_score: snap.z_score,
             taker_rt_fee_bps: snap.taker_rt_fee_bps,
@@ -1243,7 +1246,7 @@ impl Engine {
                 }
             };
 
-            let (still_running, latest_mkt, latest_book) = {
+            let (still_running, latest_mkt, latest_book, latest_snap) = {
                 let mut g = eng.inner.write().unwrap();
                 g.ollama_connected = true;
                 g.ollama_timed_out = false;
@@ -1253,7 +1256,7 @@ impl Engine {
                 if g.ai_history.len() > 25 {
                     g.ai_history.truncate(25);
                 }
-                (g.running, g.active_market.clone(), g.active_book.clone())
+                (g.running, g.active_market.clone(), g.active_book.clone(), g.last_snap.clone())
             };
 
             eng.add_log(
@@ -1313,6 +1316,11 @@ impl Engine {
             }
 
             if cur_pos.is_none() && (dec.action == "LONG" || dec.action == "SHORT") {
+                if let Err(reason) = strategy::is_direction_allowed(cur_cfg.direction_bias, &latest_snap, &dec.action) {
+                    eng.add_log("INFO", format!("AI {} blocked: {}", dec.action, reason));
+                    eng.publish_snapshot();
+                    return;
+                }
                 if dec.confidence < cur_cfg.min_ai_confidence {
                     eng.add_log(
                         "INFO",

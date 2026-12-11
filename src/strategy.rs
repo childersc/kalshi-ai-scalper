@@ -29,6 +29,9 @@ pub struct MicrostructureSnapshot {
     pub ema_fast: f64,
     pub ema_slow: f64,
     pub ema_diff_bps: f64,
+    pub ema_macro: f64,
+    pub macro_trend_bps: f64,
+    pub macro_trend: String, // BULL, BEAR, FLAT
     pub rsi14: f64,
     pub z_score: f64,
     pub volatility_bps: f64,
@@ -75,6 +78,7 @@ pub struct MicrostructureTracker {
     ticks: VecDeque<PriceTick>,
     ema_fast: f64,
     ema_slow: f64,
+    ema_macro: f64,
     ref_ema_fast: f64,
     ref_ema_slow: f64,
     tick_count: usize,
@@ -90,6 +94,7 @@ impl MicrostructureTracker {
             ticks: VecDeque::with_capacity(max_ticks.max(60)),
             ema_fast: 0.0,
             ema_slow: 0.0,
+            ema_macro: 0.0,
             ref_ema_fast: 0.0,
             ref_ema_slow: 0.0,
             tick_count: 0,
@@ -103,6 +108,7 @@ impl MicrostructureTracker {
         self.ticks.clear();
         self.ema_fast = 0.0;
         self.ema_slow = 0.0;
+        self.ema_macro = 0.0;
         self.ref_ema_fast = 0.0;
         self.ref_ema_slow = 0.0;
         self.tick_count = 0;
@@ -141,11 +147,14 @@ impl MicrostructureTracker {
             if self.tick_count == 1 {
                 self.ema_fast = mid;
                 self.ema_slow = mid;
+                self.ema_macro = mid;
             } else {
                 let af = 2.0 / 7.0; // EMA-6
                 let aslow = 2.0 / 21.0; // EMA-20
+                let amacro = 2.0 / 181.0; // EMA-180 (~1 min macro trend)
                 self.ema_fast = af * mid + (1.0 - af) * self.ema_fast;
                 self.ema_slow = aslow * mid + (1.0 - aslow) * self.ema_slow;
+                self.ema_macro = amacro * mid + (1.0 - amacro) * self.ema_macro;
             }
             if ref_px > 0.0 {
                 if self.ref_ema_fast == 0.0 {
@@ -238,6 +247,20 @@ impl MicrostructureTracker {
             self.consec_bear = 0;
         }
 
+        let macro_trend_bps = if self.ema_macro > 0.0 && mid > 0.0 {
+            ((mid - self.ema_macro) / self.ema_macro) * 10_000.0
+        } else {
+            0.0
+        };
+        let macro_trend = if macro_trend_bps >= 3.0 {
+            "BULL"
+        } else if macro_trend_bps <= -3.0 {
+            "BEAR"
+        } else {
+            "FLAT"
+        }
+        .to_string();
+
         MicrostructureSnapshot {
             ticker: mkt.ticker.clone(),
             timestamp: now,
@@ -253,6 +276,9 @@ impl MicrostructureTracker {
             ema_fast: self.ema_fast,
             ema_slow: self.ema_slow,
             ema_diff_bps,
+            ema_macro: self.ema_macro,
+            macro_trend_bps,
+            macro_trend,
             rsi14,
             z_score,
             volatility_bps: vol_bps,
@@ -261,6 +287,47 @@ impl MicrostructureTracker {
             tick_count: self.tick_count,
             consec_bull_ticks: self.consec_bull,
             consec_bear_ticks: self.consec_bear,
+        }
+    }
+}
+
+/// Hard directional bias & macro trend gate enforced across Quant, Hybrid, AND AI Autonomous modes.
+pub fn is_direction_allowed(
+    bias: crate::config::DirectionBias,
+    snap: &MicrostructureSnapshot,
+    side: &str,
+) -> Result<(), String> {
+    use crate::config::DirectionBias;
+    match bias {
+        DirectionBias::Both => Ok(()),
+        DirectionBias::LongOnly => {
+            if side == "SHORT" {
+                Err("Direction Bias locked to LONG ONLY".into())
+            } else {
+                Ok(())
+            }
+        }
+        DirectionBias::ShortOnly => {
+            if side == "LONG" {
+                Err("Direction Bias locked to SHORT ONLY".into())
+            } else {
+                Ok(())
+            }
+        }
+        DirectionBias::AutoTrend => {
+            if snap.macro_trend == "BEAR" && side == "LONG" {
+                Err(format!(
+                    "Auto-Trend blocked counter-trend LONG (Macro BEAR {:+.1}bps)",
+                    snap.macro_trend_bps
+                ))
+            } else if snap.macro_trend == "BULL" && side == "SHORT" {
+                Err(format!(
+                    "Auto-Trend blocked counter-trend SHORT (Macro BULL {:+.1}bps)",
+                    snap.macro_trend_bps
+                ))
+            } else {
+                Ok(())
+            }
         }
     }
 }
@@ -467,6 +534,15 @@ pub fn evaluate_entry(
         + (snap.tape_delta < -0.10) as u8;
 
     if score >= thresh {
+        if let Err(reason) = is_direction_allowed(cfg.direction_bias, snap, "LONG") {
+            return QuantSignal {
+                action: "HOLD".into(),
+                score,
+                entry_style: style.into(),
+                reason,
+                ..Default::default()
+            };
+        }
         // Block only true blow-off exhaustion tops (not normal breakout momentum!)
         if snap.rsi14 > 84.0 || snap.z_score > 2.8 || snap.basis_bps > 25.0 {
             return QuantSignal {
@@ -504,13 +580,22 @@ pub fn evaluate_entry(
             target_price: px,
             setup_triggered: true,
             reason: format!(
-                "LONG confirmed ({}/4 factors | RefMom {:+.1}bps, Basis {:+.1}bps, OBI {:+.2})",
-                bull_factors, snap.ref_momentum_bps, snap.basis_bps, snap.obi
+                "LONG confirmed ({}/4 factors | Macro {} {:+.1}bps, OBI {:+.2})",
+                bull_factors, snap.macro_trend, snap.macro_trend_bps, snap.obi
             ),
         };
     }
 
     if score <= -thresh {
+        if let Err(reason) = is_direction_allowed(cfg.direction_bias, snap, "SHORT") {
+            return QuantSignal {
+                action: "HOLD".into(),
+                score,
+                entry_style: style.into(),
+                reason,
+                ..Default::default()
+            };
+        }
         if snap.rsi14 < 16.0 || snap.z_score < -2.8 || snap.basis_bps < -25.0 {
             return QuantSignal {
                 action: "HOLD".into(),

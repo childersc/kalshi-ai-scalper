@@ -1,4 +1,4 @@
-use crate::config::{Config, SpeedPreset, StrategyMode, TradingMode};
+use crate::config::{Config, DirectionBias, SpeedPreset, StrategyMode, TradingMode};
 use crate::engine::{AppSnapshot, Engine, APP_VERSION};
 use crate::kalshi;
 use crate::ledger::OpenPosition;
@@ -780,6 +780,41 @@ impl ScalperApp {
                     }
                 });
 
+                // 1-Click Direction Bias / Macro Trend Filter
+                ui.add_space(3.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Bias:").small().color(TEXT_MUTED));
+                    for (lbl, bias, active_col) in [
+                        ("Auto", DirectionBias::AutoTrend, CYAN),
+                        ("Both", DirectionBias::Both, PURPLE),
+                        ("Long", DirectionBias::LongOnly, GREEN),
+                        ("Short", DirectionBias::ShortOnly, RED),
+                    ] {
+                        let active = snap.config.direction_bias == bias;
+                        let btn = egui::Button::new(
+                            RichText::new(lbl)
+                                .small()
+                                .strong()
+                                .color(if active { Color32::BLACK } else { TEXT_PRI }),
+                        )
+                        .fill(if active { active_col } else { BG_CARD });
+                        if ui
+                            .add(btn)
+                            .on_hover_text(match bias {
+                                DirectionBias::AutoTrend => "Auto-Trend: blocks LONG in Macro BEAR trend, blocks SHORT in Macro BULL trend",
+                                DirectionBias::Both => "Allow both LONG and SHORT entries",
+                                DirectionBias::LongOnly => "Only allow LONG entries (blocks all SHORTs)",
+                                DirectionBias::ShortOnly => "Only allow SHORT entries (blocks all LONGs)",
+                            })
+                            .clicked()
+                        {
+                            let _ = self.engine.cfg_store.update(|c| c.direction_bias = bias);
+                            self.engine.publish_snapshot();
+                            self.engine.set_toast(format!("Direction Bias set to {}", bias.short_label()), false);
+                        }
+                    }
+                });
+
                 ui.add_space(4.0);
                 // Model Dropdown (sorted smallest/fastest first, showing size in GB)
                 let mut cur_model = snap.config.ollama_model.clone();
@@ -1106,6 +1141,9 @@ impl ScalperApp {
                         let s = &snap.last_snap;
                         let q = &snap.last_quant;
                         ui.horizontal_wrapped(|ui| {
+                            let tr_lbl = if s.macro_trend.is_empty() { "FLAT" } else { &s.macro_trend };
+                            let tr_col = if tr_lbl == "BULL" { GREEN } else if tr_lbl == "BEAR" { RED } else { TEXT_MUTED };
+                            metric_inline(ui, "TREND", &format!("{} ({:+.1}bps)", tr_lbl, s.macro_trend_bps), tr_col);
                             metric_inline(ui, "REF", &format!("{:+.1}bps", s.ref_momentum_bps), if s.ref_momentum_bps > 0.5 { GREEN } else if s.ref_momentum_bps < -0.5 { RED } else { TEXT_PRI });
                             metric_inline(ui, "BASIS", &format!("{:+.1}bps", s.basis_bps), CYAN);
                             metric_inline(ui, "OBI", &format!("{:+.2}", s.obi), if s.obi > 0.15 { GREEN } else if s.obi < -0.15 { RED } else { TEXT_PRI });
