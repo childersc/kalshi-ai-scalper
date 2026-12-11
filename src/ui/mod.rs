@@ -56,6 +56,8 @@ pub struct ScalperApp {
     show_kill_confirm: bool,
     show_live_start_confirm: bool,
     show_reset_paper: bool,
+    show_update_modal: bool,
+    update_installing: bool,
     reset_paper_amt: String,
 }
 
@@ -85,6 +87,8 @@ impl ScalperApp {
             show_kill_confirm: false,
             show_live_start_confirm: false,
             show_reset_paper: false,
+            show_update_modal: false,
+            update_installing: false,
             reset_paper_amt: "12.00".into(),
         }
     }
@@ -119,6 +123,9 @@ impl eframe::App for ScalperApp {
         if self.show_reset_paper {
             self.render_reset_paper_modal(ctx);
         }
+        if self.show_update_modal {
+            self.render_update_modal(ctx, &snap);
+        }
     }
 }
 
@@ -146,7 +153,38 @@ impl ScalperApp {
                             .size(15.0)
                             .color(TEXT_PRI),
                     );
-                    pill(ui, &format!("v{}", APP_VERSION), CYAN, BG_CARD);
+                    let has_upd = snap
+                        .update_info
+                        .as_ref()
+                        .map(|u| u.update_available)
+                        .unwrap_or(false);
+                    let ver_label = if has_upd {
+                        format!("⬆ v{} • Update Ready", APP_VERSION)
+                    } else {
+                        format!("v{}", APP_VERSION)
+                    };
+                    let ver_btn = egui::Button::new(
+                        RichText::new(ver_label)
+                            .strong()
+                            .size(13.5)
+                            .monospace()
+                            .color(if has_upd { Color32::BLACK } else { CYAN }),
+                    )
+                    .fill(if has_upd { GREEN } else { BG_CARD })
+                    .stroke(Stroke::new(1.2_f32, if has_upd { GREEN } else { CYAN }))
+                    .corner_radius(CornerRadius::same(5))
+                    .min_size(Vec2::new(0.0, 26.0));
+                    if ui
+                        .add(ver_btn)
+                        .on_hover_text("Click to check for updates & install from GitHub")
+                        .clicked()
+                    {
+                        self.show_update_modal = true;
+                        let eng = self.engine.clone();
+                        self.rt.spawn(async move {
+                            let _ = eng.check_updates().await;
+                        });
+                    }
 
                     let mode_col = match snap.config.mode {
                         TradingMode::Live => RED,
@@ -1628,6 +1666,125 @@ impl ScalperApp {
                     }
                 });
             });
+    }
+
+    fn render_update_modal(&mut self, ctx: &egui::Context, snap: &AppSnapshot) {
+        let mut open = self.show_update_modal;
+        let mut close_clicked = false;
+        egui::Window::new("⬆ Software Update — Kalshi Perps AI Scalper")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(430.0)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Installed Version:").color(TEXT_MUTED));
+                    ui.label(RichText::new(format!("v{}", APP_VERSION)).strong().monospace().size(14.0).color(CYAN));
+                });
+
+                ui.add_space(6.0);
+                match &snap.update_info {
+                    Some(info) if info.update_available => {
+                        egui::Frame::new()
+                            .fill(Color32::from_rgb(16, 42, 28))
+                            .corner_radius(CornerRadius::same(6))
+                            .stroke(Stroke::new(1.0_f32, GREEN))
+                            .inner_margin(egui::Margin::same(10))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "🎉 Update Available: v{} → v{}",
+                                        info.current_version, info.latest_version
+                                    ))
+                                    .strong()
+                                    .size(14.5)
+                                    .color(GREEN),
+                                );
+                                if !info.notes.trim().is_empty() {
+                                    ui.add_space(4.0);
+                                    egui::ScrollArea::vertical()
+                                        .max_height(120.0)
+                                        .show(ui, |ui| {
+                                            ui.label(RichText::new(info.notes.trim()).small().color(TEXT_PRI));
+                                        });
+                                }
+                            });
+
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            if self.update_installing {
+                                ui.label(RichText::new("⏳ Downloading & installing update...").strong().color(AMBER));
+                            } else {
+                                let install_btn = egui::Button::new(
+                                    RichText::new(format!("⬆ Update Now to v{}", info.latest_version))
+                                        .strong()
+                                        .size(13.5)
+                                        .color(Color32::BLACK),
+                                )
+                                .fill(GREEN)
+                                .min_size(Vec2::new(170.0, 30.0));
+                                if ui.add(install_btn).clicked() {
+                                    self.update_installing = true;
+                                    let eng = self.engine.clone();
+                                    self.rt.spawn(async move {
+                                        if let Err(e) = eng.apply_update().await {
+                                            eng.set_toast(format!("Update failed: {}", e), true);
+                                        }
+                                    });
+                                }
+                            }
+                            if !info.release_url.is_empty() && ui.button("Open Release Page").clicked() {
+                                let _ = open::that(&info.release_url);
+                            }
+                            if ui.button("Later").clicked() {
+                                close_clicked = true;
+                            }
+                        });
+                    }
+                    Some(info) => {
+                        ui.label(
+                            RichText::new(format!(
+                                "✓ You're on the latest version (v{}).",
+                                info.current_version
+                            ))
+                            .strong()
+                            .size(13.5)
+                            .color(GREEN),
+                        );
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("↻ Check Again").clicked() {
+                                let eng = self.engine.clone();
+                                self.rt.spawn(async move {
+                                    match eng.check_updates().await {
+                                        Ok(u) if u.update_available => {
+                                            eng.set_toast(format!("Update v{} found!", u.latest_version), false);
+                                        }
+                                        Ok(u) => {
+                                            eng.set_toast(format!("Up to date (v{})", u.current_version), false);
+                                        }
+                                        Err(e) => {
+                                            eng.set_toast(format!("Update check failed: {}", e), true);
+                                        }
+                                    }
+                                });
+                            }
+                            if ui.button("Close").clicked() {
+                                close_clicked = true;
+                            }
+                        });
+                    }
+                    None => {
+                        ui.label(RichText::new("Checking GitHub Releases for updates...").color(AMBER));
+                        ui.add_space(8.0);
+                        if ui.button("Close").clicked() {
+                            close_clicked = true;
+                        }
+                    }
+                }
+            });
+        self.show_update_modal = open && !close_clicked;
     }
 }
 
