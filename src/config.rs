@@ -143,6 +143,10 @@ pub struct Config {
     // Multi-instrument Watchlist & Concurrent Scanner
     pub watchlist: Vec<String>,
     pub enabled_instruments: Vec<String>,
+
+    // Autonomous AI Self-Tuning Optimizer
+    pub ai_auto_tune_enabled: bool,
+    pub ai_auto_tune_every_n_trades: usize,
 }
 
 impl Default for Config {
@@ -198,6 +202,9 @@ impl Default for Config {
 
             watchlist: vec!["KXBTCPERP".to_string(), "KXETHPERP".to_string()],
             enabled_instruments: vec!["KXBTCPERP".to_string()],
+
+            ai_auto_tune_enabled: true,
+            ai_auto_tune_every_n_trades: 5,
         }
     }
 }

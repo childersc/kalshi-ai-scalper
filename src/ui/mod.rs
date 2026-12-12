@@ -1150,6 +1150,42 @@ impl ScalperApp {
                             let _ = eng.check_ollama().await;
                         });
                     }
+                    let tune_on = snap.config.ai_auto_tune_enabled;
+                    let tune_toggle = egui::Button::new(
+                        RichText::new(if tune_on { "🧠 Auto-Tune: ON" } else { "🧠 Auto-Tune: OFF" })
+                            .small()
+                            .strong()
+                            .color(if tune_on { Color32::BLACK } else { TEXT_MUTED }),
+                    )
+                    .fill(if tune_on { PURPLE } else { BG_CARD });
+                    if ui
+                        .add(tune_toggle)
+                        .on_hover_text("Automatically asks local Ollama every 5 closed trades to optimize your JSON settings for higher win rate")
+                        .clicked()
+                    {
+                        let _ = self.engine.cfg_store.update(|c| c.ai_auto_tune_enabled = !c.ai_auto_tune_enabled);
+                        self.engine.reload_clients();
+                    }
+                    if ui
+                        .small_button("⚡ Tune Now")
+                        .on_hover_text("Ask local Ollama right now to analyze your recent trades and optimize your JSON settings")
+                        .clicked()
+                    {
+                        let eng = self.engine.clone();
+                        self.rt.spawn(async move {
+                            match eng.run_ai_auto_tune().await {
+                                Ok(_) => {}
+                                Err(e) => eng.set_toast(format!("Auto-Tune: {}", e), true),
+                            }
+                        });
+                    }
+                    if !snap.last_auto_tune_note.is_empty() {
+                        ui.label(
+                            RichText::new(&snap.last_auto_tune_note)
+                                .small()
+                                .color(PURPLE),
+                        );
+                    }
                     if !has_fast_model && snap.ollama_connected {
                         if ui
                             .add(

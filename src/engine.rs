@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-pub const APP_VERSION: &str = "3.7.3";
+pub const APP_VERSION: &str = "3.8.0";
 
 #[derive(Debug, Clone)]
 pub struct LogEntry {
@@ -104,6 +104,7 @@ pub struct AppSnapshot {
 
     pub update_info: Option<UpdateInfo>,
     pub toast_message: Option<(String, bool, DateTime<Utc>)>,
+    pub last_auto_tune_note: String,
 }
 
 struct EngineInner {
@@ -154,6 +155,8 @@ struct EngineInner {
     logs: Vec<LogEntry>,
     update_info: Option<UpdateInfo>,
     toast_message: Option<(String, bool, DateTime<Utc>)>,
+    last_auto_tune_note: String,
+    trades_since_auto_tune: usize,
 }
 
 #[derive(Clone)]
@@ -218,6 +221,8 @@ impl Engine {
             logs: Vec::new(),
             update_info: None,
             toast_message: None,
+            last_auto_tune_note: String::new(),
+            trades_since_auto_tune: 0,
         };
 
         let eng = Self {
@@ -321,6 +326,81 @@ impl Engine {
             "break even".to_string()
         };
         self.speak_alert(format!("{} on {}, {}.", prefix, inst, outcome));
+
+        // Autonomous AI Self-Tuner: trigger every N closed trades automatically
+        let cfg = self.cfg_store.get();
+        if cfg.ai_auto_tune_enabled && cfg.ai_auto_tune_every_n_trades > 0 {
+            let should_tune = {
+                let mut g = self.inner.write().unwrap();
+                g.trades_since_auto_tune += 1;
+                if g.trades_since_auto_tune >= cfg.ai_auto_tune_every_n_trades {
+                    g.trades_since_auto_tune = 0;
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_tune {
+                let eng = self.clone();
+                if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                    rt.spawn(async move {
+                        let _ = eng.run_ai_auto_tune().await;
+                    });
+                }
+            }
+        }
+    }
+
+    pub async fn run_ai_auto_tune(&self) -> Result<String> {
+        let cfg = self.cfg_store.get();
+        let recent = self.ledger.recent_closed_trades(cfg.mode.as_str(), 15);
+        if recent.is_empty() {
+            anyhow::bail!("Need at least 1 closed trade before AI Auto-Tune can optimize");
+        }
+
+        let (oc, snap_now) = {
+            let g = self.inner.read().unwrap();
+            (g.ollama_client.clone(), g.last_snap.clone())
+        };
+
+        let wins = recent.iter().filter(|t| t.result == "WIN").count();
+        let losses = recent.iter().filter(|t| t.result == "LOSS").count();
+        let timeouts = recent.iter().filter(|t| t.exit_reason.contains("Max hold")).count();
+        let stop_losses = recent.iter().filter(|t| t.exit_reason.contains("Stop-loss")).count();
+        let tps = recent.iter().filter(|t| t.exit_reason.contains("Take-profit") || t.exit_reason.contains("Maker TP")).count();
+        let maker_exits = recent.iter().filter(|t| t.exit_style.eq_ignore_ascii_case("MAKER")).count();
+        let avg_abs_move = recent.iter().map(|t| t.move_bps.abs()).sum::<f64>() / recent.len() as f64;
+        let total_fees: f64 = recent.iter().map(|t| t.total_fees_usd).sum();
+        let total_net: f64 = recent.iter().map(|t| t.net_pnl_usd).sum();
+
+        let report = format!(
+            "RECENT {} TRADES: {}W-{}L | Net ${:+.4} | Fees ${:.4} | Avg |move| {:.1}bps | Exits: {} TP, {} SL, {} Max-Hold timeouts | Maker exits: {}/{}\n\
+             CURRENT MARKET: {} | Vol {:.1}bps | MacroTrend {} ({:+.1}bps)\n\
+             CURRENT CONFIG: take_profit_bps={}, stop_loss_bps={}, trailing_stop_bps={}, max_hold_seconds={}, signal_threshold={}, min_ai_confidence={}, cooldown_seconds={}, prefer_maker_orders={}",
+            recent.len(), wins, losses, total_net, total_fees, avg_abs_move, tps, stop_losses, timeouts, maker_exits, recent.len(),
+            cfg.active_ticker, snap_now.volatility_bps, snap_now.macro_trend, snap_now.macro_trend_bps,
+            cfg.take_profit_bps, cfg.stop_loss_bps, cfg.trailing_stop_bps, cfg.max_hold_seconds,
+            cfg.signal_threshold, cfg.min_ai_confidence, cfg.cooldown_seconds, cfg.prefer_maker_orders
+        );
+
+        let suggestion = oc.suggest_tuning_patch(&cfg.ollama_model, &report).await?;
+        let mut updated_cfg = self.cfg_store.get();
+        let count = updated_cfg.apply_json_patch(&suggestion.patch_json)?;
+        self.cfg_store.save(&updated_cfg)?;
+
+        let note = format!(
+            "AI Auto-Tuned {} param(s): {} ({})",
+            count, suggestion.reason, suggestion.patch_json
+        );
+        {
+            let mut g = self.inner.write().unwrap();
+            g.last_auto_tune_note = note.clone();
+        }
+        self.add_log("AI", format!("🧠 {}", note));
+        self.set_toast(format!("🧠 AI Auto-Tuned {} setting(s)!", count), false);
+        self.speak_alert("AI optimizer updated your scalping settings.");
+        self.publish_snapshot();
+        Ok(note)
     }
 
     pub fn snapshot(&self) -> Arc<AppSnapshot> {
@@ -409,6 +489,7 @@ impl Engine {
             logs: g.logs.clone(),
             update_info: g.update_info.clone(),
             toast_message: g.toast_message.clone(),
+            last_auto_tune_note: g.last_auto_tune_note.clone(),
         };
         drop(g);
         *self.snapshot.write().unwrap() = Arc::new(snap);

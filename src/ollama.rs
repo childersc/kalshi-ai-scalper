@@ -274,6 +274,100 @@ impl Client {
         }
         Ok(())
     }
+
+    /// Asks local Ollama to analyze recent closed-trade performance and return a safe JSON tuning patch.
+    pub async fn suggest_tuning_patch(&self, model: &str, report: &str) -> Result<AutoTuneSuggestion> {
+        let url = format!("{}/api/chat", self.base_url);
+        let sys = "You are a quantitative scalping optimizer for Kalshi Perpetuals. \
+            Analyze the user's recent closed trades, fees, exit reasons, and volatility, then output ONLY a single raw JSON object with improved tuning parameters and a short `reason` string. \
+            Allowed numeric/bool keys: take_profit_bps (12..60), stop_loss_bps (14..50), trailing_stop_bps (0..25), max_hold_seconds (180..1800), signal_threshold (0.15..0.45), min_ai_confidence (0.50..0.80), cooldown_seconds (5..60), prefer_maker_orders (bool), reason (string). \
+            Rules: If most exits are Max-Hold Taker timeouts, lower take_profit_bps toward actual move size and keep prefer_maker_orders=true. If most exits are Stop-Loss noise hits, widen stop_loss_bps. If volatility is <1.5bps, raise signal_threshold. Output ONLY valid JSON, no markdown.";
+
+        let mut body = serde_json::json!({
+            "model": model,
+            "stream": false,
+            "messages": [
+                {"role": "system", "content": sys},
+                {"role": "user", "content": report}
+            ],
+            "options": {
+                "temperature": 0.15,
+                "num_ctx": 1536,
+                "num_predict": 220
+            }
+        });
+        let ml = model.to_lowercase();
+        if ml.contains("qwen3") || ml.contains("deepseek-r1") || ml.contains("gemma4") || ml.contains("thinking") {
+            body["think"] = serde_json::json!(false);
+        }
+
+        let resp = self.http.post(&url).json(&body).send().await?;
+        if !resp.status().is_success() {
+            let status = resp.status().as_u16();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(anyhow!("ollama auto-tune HTTP {}: {}", status, text));
+        }
+        let v: serde_json::Value = resp.json().await?;
+        let raw = v
+            .get("message")
+            .and_then(|m| m.get("content"))
+            .and_then(|c| c.as_str())
+            .unwrap_or("")
+            .trim();
+
+        // Extract JSON object between first '{' and last '}'
+        let start = raw.find('{').ok_or_else(|| anyhow!("AI auto-tuner returned no JSON object"))?;
+        let end = raw.rfind('}').ok_or_else(|| anyhow!("AI auto-tuner returned incomplete JSON"))?;
+        let slice = &raw[start..=end];
+        let parsed: serde_json::Value = serde_json::from_str(slice)
+            .map_err(|e| anyhow!("AI auto-tuner JSON parse error: {}", e))?;
+
+        let reason = parsed
+            .get("reason")
+            .and_then(|r| r.as_str())
+            .unwrap_or("Adjusted parameters based on recent trade telemetry")
+            .to_string();
+
+        // Build strictly whitelisted & clamped patch map
+        let mut safe_patch = serde_json::Map::new();
+        if let Some(x) = parsed.get("take_profit_bps").and_then(|v| v.as_f64()) {
+            safe_patch.insert("take_profit_bps".into(), serde_json::json!(x.clamp(12.0, 60.0)));
+        }
+        if let Some(x) = parsed.get("stop_loss_bps").and_then(|v| v.as_f64()) {
+            safe_patch.insert("stop_loss_bps".into(), serde_json::json!(x.clamp(14.0, 50.0)));
+        }
+        if let Some(x) = parsed.get("trailing_stop_bps").and_then(|v| v.as_f64()) {
+            safe_patch.insert("trailing_stop_bps".into(), serde_json::json!(x.clamp(0.0, 25.0)));
+        }
+        if let Some(x) = parsed.get("max_hold_seconds").and_then(|v| v.as_u64()) {
+            safe_patch.insert("max_hold_seconds".into(), serde_json::json!(x.clamp(180, 1800)));
+        }
+        if let Some(x) = parsed.get("signal_threshold").and_then(|v| v.as_f64()) {
+            safe_patch.insert("signal_threshold".into(), serde_json::json!(x.clamp(0.15, 0.45)));
+        }
+        if let Some(x) = parsed.get("min_ai_confidence").and_then(|v| v.as_f64()) {
+            safe_patch.insert("min_ai_confidence".into(), serde_json::json!(x.clamp(0.50, 0.80)));
+        }
+        if let Some(x) = parsed.get("cooldown_seconds").and_then(|v| v.as_u64()) {
+            safe_patch.insert("cooldown_seconds".into(), serde_json::json!(x.clamp(5, 60)));
+        }
+        if let Some(b) = parsed.get("prefer_maker_orders").and_then(|v| v.as_bool()) {
+            safe_patch.insert("prefer_maker_orders".into(), serde_json::json!(b));
+        }
+
+        if safe_patch.is_empty() {
+            return Err(anyhow!("AI auto-tuner suggested no valid parameter changes"));
+        }
+
+        let patch_json = serde_json::to_string(&serde_json::Value::Object(safe_patch))?;
+        Ok(AutoTuneSuggestion { patch_json, reason })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AutoTuneSuggestion {
+    pub patch_json: String,
+    pub reason: String,
 }
 
 pub fn pick_best_model(models: &[ModelInfo]) -> Option<String> {
