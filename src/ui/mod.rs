@@ -1701,6 +1701,14 @@ impl ScalperApp {
                             self.engine.set_toast("Playing Neural AI Voice test...", false);
                         }
                     });
+                    let verr = self.engine.voice_last_error();
+                    if !verr.is_empty() {
+                        ui.label(
+                            RichText::new(format!("Voice status: {}", verr))
+                                .small()
+                                .color(RED),
+                        );
+                    }
                 });
 
                 ui.separator();

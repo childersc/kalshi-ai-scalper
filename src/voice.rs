@@ -13,8 +13,8 @@ use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
 
 const TRUSTED_CLIENT_TOKEN: &str = "6A5AA1D4EAFF4E9FB37E23D68491D6F4";
-const CHROMIUM_FULL_VERSION: &str = "130.0.2849.68";
-const SEC_MS_GEC_VERSION: &str = "1-130.0.2849.68";
+const CHROMIUM_FULL_VERSION: &str = "155.0.4283.45";
+const SEC_MS_GEC_VERSION: &str = "1-155.0.4283.45";
 const WIN_EPOCH_OFFSET_SECS: u64 = 11_644_473_600;
 
 pub const AVAILABLE_VOICES: &[(&str, &str)] = &[
@@ -35,6 +35,7 @@ struct SpeakRequest {
 #[derive(Clone)]
 pub struct VoiceEngine {
     tx: mpsc::UnboundedSender<SpeakRequest>,
+    last_error: std::sync::Arc<std::sync::RwLock<String>>,
 }
 
 impl VoiceEngine {
@@ -42,6 +43,8 @@ impl VoiceEngine {
         let cache_dir = data_dir.join("voice_cache");
         let _ = fs::create_dir_all(&cache_dir);
         let (tx, mut rx) = mpsc::unbounded_channel::<SpeakRequest>();
+        let last_error = std::sync::Arc::new(std::sync::RwLock::new(String::new()));
+        let err_clone = last_error.clone();
 
         rt.spawn(async move {
             while let Some(mut req) = rx.recv().await {
@@ -53,11 +56,22 @@ impl VoiceEngine {
                         break;
                     }
                 }
-                let _ = synthesize_and_play(&cache_dir, &req.text, &req.voice, req.volume).await;
+                match synthesize_and_play(&cache_dir, &req.text, &req.voice, req.volume).await {
+                    Ok(_) => {
+                        if let Ok(mut g) = err_clone.write() {
+                            g.clear();
+                        }
+                    }
+                    Err(e) => {
+                        if let Ok(mut g) = err_clone.write() {
+                            *g = format!("{}", e);
+                        }
+                    }
+                }
             }
         });
 
-        Self { tx }
+        Self { tx, last_error }
     }
 
     pub fn speak(&self, text: impl Into<String>, voice: impl Into<String>, volume: f32) {
@@ -70,6 +84,11 @@ impl VoiceEngine {
             voice: voice.into(),
             volume: volume.clamp(0.05, 1.5),
         });
+    }
+
+    #[allow(dead_code)]
+    pub fn last_error(&self) -> String {
+        self.last_error.read().map(|g| g.clone()).unwrap_or_default()
     }
 }
 
@@ -158,11 +177,27 @@ async fn fetch_edge_neural_mp3(text: &str, voice: &str) -> Result<Vec<u8>> {
         .as_secs();
     let gec = generate_sec_ms_gec(now_secs);
     let conn_id = Uuid::new_v4().simple().to_string();
-    let url = format!(
+
+    // Primary: new 2026 api.msedgeservices.com endpoint (bypasses legacy speech.platform.bing.com 403)
+    let primary_url = format!(
+        "wss://api.msedgeservices.com/tts/cognitiveservices/websocket/v1?Ocp-Apim-Subscription-Key={}&ConnectionId={}",
+        TRUSTED_CLIENT_TOKEN, conn_id
+    );
+    // Fallback: legacy speech.platform.bing.com endpoint
+    let fallback_url = format!(
         "wss://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1?TrustedClientToken={}&Sec-MS-GEC={}&Sec-MS-GEC-Version={}&ConnectionId={}",
         TRUSTED_CLIENT_TOKEN, gec, SEC_MS_GEC_VERSION, conn_id
     );
 
+    match fetch_from_ws_url(&primary_url, text, voice).await {
+        Ok(audio) => Ok(audio),
+        Err(primary_err) => fetch_from_ws_url(&fallback_url, text, voice)
+            .await
+            .map_err(|fb_err| anyhow!("Primary TTS failed ({}); fallback failed ({})", primary_err, fb_err)),
+    }
+}
+
+async fn fetch_from_ws_url(url: &str, text: &str, voice: &str) -> Result<Vec<u8>> {
     let mut req = url.into_client_request()?;
     let muid = Uuid::new_v4().simple().to_string().to_uppercase();
     let ua = format!(
@@ -177,6 +212,8 @@ async fn fetch_edge_neural_mp3(text: &str, voice: &str) -> Result<Vec<u8>> {
     );
     req.headers_mut()
         .insert("Cookie", HeaderValue::from_str(&format!("muid={};", muid))?);
+    req.headers_mut()
+        .insert("Accept-Language", HeaderValue::from_static("en-US,en;q=0.9"));
 
     let (mut ws, _) = tokio::time::timeout(
         std::time::Duration::from_secs(8),

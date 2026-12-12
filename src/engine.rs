@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-pub const APP_VERSION: &str = "3.4.2";
+pub const APP_VERSION: &str = "3.4.3";
 
 #[derive(Debug, Clone)]
 pub struct LogEntry {
@@ -256,6 +256,13 @@ impl Engine {
                 cfg.voice_volume,
             );
         }
+    }
+
+    pub fn voice_last_error(&self) -> String {
+        self.voice
+            .as_ref()
+            .map(|v| v.last_error())
+            .unwrap_or_default()
     }
 
     fn speak_trade_open(&self, side: &str, ticker: &str, is_maker: bool) {
