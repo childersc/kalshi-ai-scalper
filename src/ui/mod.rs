@@ -1071,7 +1071,14 @@ impl ScalperApp {
                     .or_else(|| snap.open_positions.first());
 
                 if let Some(pos) = active_pos {
-                    let in_profit = pos.unrealized_pnl_usd >= 0.0;
+                    let exit_fee_bps = if snap.config.prefer_maker_orders {
+                        snap.config.default_maker_fee_bps
+                    } else {
+                        snap.config.default_taker_fee_bps
+                    };
+                    let est_exit_fee = pos.notional_usd * (exit_fee_bps / 10_000.0);
+                    let net_after_fees = pos.unrealized_pnl_usd - pos.entry_fee_usd - est_exit_fee;
+                    let in_profit = net_after_fees > 0.0;
                     let accent = if in_profit { GREEN } else { RED };
                     let bg = if in_profit {
                         Color32::from_rgb(10, 48, 30)
@@ -1105,8 +1112,8 @@ impl ScalperApp {
                                 ui.separator();
                                 ui.label(
                                     RichText::new(format!(
-                                        "${:+.4}  ({:+.1} bps)",
-                                        pos.unrealized_pnl_usd, move_bps
+                                        "Net ${:+.4}  ({:+.1} bps)",
+                                        net_after_fees, move_bps
                                     ))
                                     .strong()
                                     .monospace()
@@ -1206,8 +1213,19 @@ impl ScalperApp {
                 // --- 60 FPS NATIVE GPU PLOT ---
                 let chart_h = (ui.available_height() * 0.50).max(200.0);
                 let chart_stroke = match active_pos {
-                    Some(p) if p.unrealized_pnl_usd >= 0.0 => Stroke::new(2.0_f32, GREEN),
-                    Some(_) => Stroke::new(2.0_f32, RED),
+                    Some(p) => {
+                        let exit_fee_bps = if snap.config.prefer_maker_orders {
+                            snap.config.default_maker_fee_bps
+                        } else {
+                            snap.config.default_taker_fee_bps
+                        };
+                        let net = p.unrealized_pnl_usd - p.entry_fee_usd - p.notional_usd * (exit_fee_bps / 10_000.0);
+                        if net > 0.0 {
+                            Stroke::new(2.0_f32, GREEN)
+                        } else {
+                            Stroke::new(2.0_f32, RED)
+                        }
+                    }
                     None => Stroke::new(1.0_f32, BORDER),
                 };
                 egui::Frame::new()
