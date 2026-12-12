@@ -59,6 +59,8 @@ pub struct ScalperApp {
     show_update_modal: bool,
     update_installing: bool,
     reset_paper_amt: String,
+    json_patch_input: String,
+    json_patch_status: (String, bool),
 }
 
 impl ScalperApp {
@@ -90,6 +92,8 @@ impl ScalperApp {
             show_update_modal: false,
             update_installing: false,
             reset_paper_amt: "12.00".into(),
+            json_patch_input: String::new(),
+            json_patch_status: (String::new(), false),
         }
     }
 }
@@ -1400,9 +1404,81 @@ impl ScalperApp {
         egui::Window::new("⚙ Kalshi Perps & Local Ollama Settings")
             .open(&mut open)
             .resizable(true)
-            .default_width(540.0)
+            .default_width(560.0)
             .show(ctx, |ui| {
-                egui::ScrollArea::vertical().max_height(520.0).show(ui, |ui| {
+                egui::ScrollArea::vertical().max_height(540.0).show(ui, |ui| {
+                    egui::CollapsingHeader::new(
+                        RichText::new("⚡ Quick JSON Settings Patch (Paste & Apply)")
+                            .strong()
+                            .color(CYAN),
+                    )
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(
+                                "Paste a JSON array [...] or object {...} to update tuning settings instantly. Your Kalshi API keys are protected and never overwritten.",
+                            )
+                            .small()
+                            .color(TEXT_MUTED),
+                        );
+                        ui.add(
+                            egui::TextEdit::multiline(&mut self.json_patch_input)
+                                .desired_rows(3)
+                                .desired_width(f32::INFINITY)
+                                .code_editor()
+                                .hint_text(r#"[{"take_profit_bps": 40}, {"stop_loss_bps": 25}, {"trailing_stop_bps": 0}]"#),
+                        );
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("⚡ Apply JSON & Save")
+                                            .strong()
+                                            .color(Color32::BLACK),
+                                    )
+                                    .fill(CYAN),
+                                )
+                                .clicked()
+                            {
+                                match self.settings_draft.apply_json_patch(&self.json_patch_input) {
+                                    Ok(count) => match self.engine.cfg_store.save(&self.settings_draft) {
+                                        Ok(_) => {
+                                            self.engine.reload_clients();
+                                            let msg = format!("Applied & saved {} setting(s) from JSON!", count);
+                                            self.json_patch_status = (msg.clone(), false);
+                                            self.engine.set_toast(msg, false);
+                                        }
+                                        Err(e) => {
+                                            self.json_patch_status = (format!("Save error: {}", e), true);
+                                        }
+                                    },
+                                    Err(e) => {
+                                        self.json_patch_status = (format!("{}", e), true);
+                                    }
+                                }
+                            }
+                            if ui.button("📋 Copy Current Tuning JSON").clicked() {
+                                let exported = self.settings_draft.export_tuning_json();
+                                ctx.copy_text(exported);
+                                self.json_patch_status = (
+                                    "Copied current tuning JSON to clipboard (API keys excluded).".into(),
+                                    false,
+                                );
+                            }
+                            if ui.button("Clear").clicked() {
+                                self.json_patch_input.clear();
+                                self.json_patch_status = (String::new(), false);
+                            }
+                        });
+                        if !self.json_patch_status.0.is_empty() {
+                            ui.label(
+                                RichText::new(&self.json_patch_status.0)
+                                    .small()
+                                    .color(if self.json_patch_status.1 { RED } else { GREEN }),
+                            );
+                        }
+                    });
+                    ui.separator();
                     ui.heading("1. Kalshi Perps API (/trade-api/v2/margin/*)");
                     ui.horizontal(|ui| {
                         ui.label("Execution Mode:");

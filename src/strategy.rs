@@ -710,10 +710,13 @@ pub fn evaluate_position_exit(
         };
     }
 
-    // Profit-locking trailing stop: arms once trade hits >= max(16 bps, 55% of TP)
-    let trail_arm = (cfg.take_profit_bps * 0.55).max(16.0);
+    // Fee-aware profit-locking trailing stop: only arms and fires strictly above round-trip fees
+    // so a winning trade never gets closed by the trailing stop at a net fee loss.
+    let min_profitable_trail_bps = cfg.default_maker_fee_bps + cfg.default_taker_fee_bps + 4.0;
+    let trail_arm = (cfg.take_profit_bps * 0.60).max(min_profitable_trail_bps + cfg.trailing_stop_bps);
     if cfg.trailing_stop_bps > 0.0
         && pos.best_favorable_bps >= trail_arm
+        && pnl_bps >= min_profitable_trail_bps
         && (pos.best_favorable_bps - pnl_bps) >= cfg.trailing_stop_bps
     {
         return ExitDecision {

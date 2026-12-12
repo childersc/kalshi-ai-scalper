@@ -331,6 +331,90 @@ impl Config {
         }
         self.sanitize();
     }
+
+    /// Applies a partial JSON settings update from either:
+    /// - a JSON object: `{"take_profit_bps": 40, "stop_loss_bps": 25}`
+    /// - a JSON array of objects: `[{"take_profit_bps": 40}, {"stop_loss_bps": 25}]`
+    /// - a JSON array of key/value entries: `[{"key": "take_profit_bps", "value": 40}]`
+    /// Credentials (`kalshi_api_key_id`, `kalshi_private_key_pem`, `kalshi_private_key_path`)
+    /// are protected and ignored so pasted tuning presets can never wipe or overwrite API keys.
+    pub fn apply_json_patch(&mut self, raw: &str) -> Result<usize> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            anyhow::bail!("Paste a JSON object or JSON array first");
+        }
+        let parsed: serde_json::Value = serde_json::from_str(trimmed)
+            .map_err(|e| anyhow::anyhow!("Invalid JSON: {}", e))?;
+
+        let mut patch_map = serde_json::Map::new();
+        match parsed {
+            serde_json::Value::Object(map) => {
+                for (k, v) in map {
+                    patch_map.insert(k, v);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    if let serde_json::Value::Object(obj) = item {
+                        if let (Some(serde_json::Value::String(k)), Some(v)) =
+                            (obj.get("key"), obj.get("value"))
+                        {
+                            patch_map.insert(k.clone(), v.clone());
+                        } else {
+                            for (k, v) in obj {
+                                patch_map.insert(k, v);
+                            }
+                        }
+                    } else {
+                        anyhow::bail!("Array elements must be JSON objects");
+                    }
+                }
+            }
+            _ => anyhow::bail!("Expected a JSON object {{...}} or JSON array [...]"),
+        }
+
+        const PROTECTED_KEYS: &[&str] = &[
+            "kalshi_api_key_id",
+            "kalshi_private_key_pem",
+            "kalshi_private_key_path",
+        ];
+
+        let mut base = serde_json::to_value(&*self)?;
+        let base_obj = base
+            .as_object_mut()
+            .ok_or_else(|| anyhow::anyhow!("Internal config serialization error"))?;
+
+        let mut applied = 0usize;
+        for (k, v) in patch_map {
+            if PROTECTED_KEYS.contains(&k.as_str()) {
+                continue;
+            }
+            if base_obj.contains_key(&k) {
+                base_obj.insert(k, v);
+                applied += 1;
+            }
+        }
+        if applied == 0 {
+            anyhow::bail!("No recognized setting keys found in JSON");
+        }
+
+        let mut updated: Config = serde_json::from_value(base)
+            .map_err(|e| anyhow::anyhow!("Invalid value type in JSON: {}", e))?;
+        updated.sanitize();
+        *self = updated;
+        Ok(applied)
+    }
+
+    /// Exports all tunable strategy, risk, AI, and voice settings as pretty JSON (excluding API keys).
+    pub fn export_tuning_json(&self) -> String {
+        let mut val = serde_json::to_value(self).unwrap_or_default();
+        if let Some(obj) = val.as_object_mut() {
+            obj.remove("kalshi_api_key_id");
+            obj.remove("kalshi_private_key_pem");
+            obj.remove("kalshi_private_key_path");
+        }
+        serde_json::to_string_pretty(&val).unwrap_or_else(|_| "{}".to_string())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -401,5 +485,30 @@ mod tests {
         cfg.active_ticker = "KXBTC15M-26DEC101230-30".to_string();
         cfg.sanitize();
         assert_eq!(cfg.active_ticker, "KXBTCPERP");
+    }
+
+    #[test]
+    fn applies_json_array_and_object_patches_safely() {
+        let mut cfg = Config::default();
+        cfg.kalshi_api_key_id = "KEEP-ME".into();
+
+        // Array of key/value objects + direct field objects + protected key attempt
+        let patch = r#"[
+            {"take_profit_bps": 42.0},
+            {"key": "stop_loss_bps", "value": 24.0},
+            {"trailing_stop_bps": 0.0, "kalshi_api_key_id": "HACKED"}
+        ]"#;
+        let count = cfg.apply_json_patch(patch).unwrap();
+        assert_eq!(count, 3);
+        assert_eq!(cfg.take_profit_bps, 42.0);
+        assert_eq!(cfg.stop_loss_bps, 24.0);
+        assert_eq!(cfg.trailing_stop_bps, 0.0);
+        assert_eq!(cfg.kalshi_api_key_id, "KEEP-ME");
+
+        // Plain JSON object
+        let count2 = cfg.apply_json_patch(r#"{"prefer_maker_orders": true, "max_leverage": 5.0}"#).unwrap();
+        assert_eq!(count2, 2);
+        assert!(cfg.prefer_maker_orders);
+        assert_eq!(cfg.max_leverage, 5.0);
     }
 }
