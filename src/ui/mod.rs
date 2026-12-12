@@ -364,7 +364,7 @@ impl ScalperApp {
             )
             .show(ctx, |ui| {
                 let st = &snap.stats;
-                ui.columns(6, |cols| {
+                ui.columns(8, |cols| {
                     kpi_card(
                         &mut cols[0],
                         "EQUITY / COLLATERAL",
@@ -409,16 +409,27 @@ impl ScalperApp {
                     );
                     kpi_card(
                         &mut cols[4],
-                        "PROFIT FACTOR / AVG W:L",
+                        "PROFIT FACTOR",
                         &format!("{:.2}", st.profit_factor),
                         CYAN,
-                        &format!(
-                            "W: ${:.3} (+{:.2}%) | L: ${:.3} (-{:.2}%)",
-                            st.avg_win_usd, st.avg_win_pct, st.avg_loss_usd, st.avg_loss_pct
-                        ),
+                        &format!("Expectancy: ${:+.4}", st.expectancy_usd),
                     );
                     kpi_card(
                         &mut cols[5],
+                        "AVG WIN ($ / %)",
+                        &format!("+${:.4}", st.avg_win_usd),
+                        GREEN,
+                        &format!("+{:.2}% avg per win", st.avg_win_pct),
+                    );
+                    kpi_card(
+                        &mut cols[6],
+                        "AVG LOSS ($ / %)",
+                        &format!("-${:.4}", st.avg_loss_usd),
+                        RED,
+                        &format!("-{:.2}% avg per loss", st.avg_loss_pct),
+                    );
+                    kpi_card(
+                        &mut cols[7],
                         "FEES / MAX DD",
                         &format!("${:.4}", st.total_fees_usd),
                         AMBER,
