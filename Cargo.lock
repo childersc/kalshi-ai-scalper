@@ -2143,7 +2143,7 @@ dependencies = [
 
 [[package]]
 name = "kalshi-ai-scalper"
-version = "3.5.4"
+version = "3.5.5"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

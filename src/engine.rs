@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-pub const APP_VERSION: &str = "3.5.4";
+pub const APP_VERSION: &str = "3.5.5";
 
 #[derive(Debug, Clone)]
 pub struct LogEntry {
@@ -1017,7 +1017,7 @@ impl Engine {
                 .read()
                 .unwrap()
                 .last_balance_sync
-                .map(|t| t.elapsed() > Duration::from_secs(12))
+                .map(|t| t.elapsed() > Duration::from_secs(2))
                 .unwrap_or(true);
             if needs_sync {
                 let e_bg = self.clone();
@@ -1914,6 +1914,7 @@ impl Engine {
                         ),
                     );
                     self.speak_trade_close(&pos.ticker, reason, closed.net_pnl_usd);
+                    let _ = self.sync_margin_account().await;
                     return Ok(());
                 }
             }
@@ -2379,6 +2380,7 @@ impl Engine {
                     }
                 } else if expired {
                     self.add_log("INFO", format!("[{}] Maker order {} expired unfilled", cfg.mode.as_str(), po.order_id));
+                    let _ = self.sync_margin_account().await;
                 }
             }
         }
