@@ -1357,6 +1357,13 @@ impl ScalperApp {
                             let tr_lbl = if s.macro_trend.is_empty() { "FLAT" } else { &s.macro_trend };
                             let tr_col = if tr_lbl == "BULL" { GREEN } else if tr_lbl == "BEAR" { RED } else { TEXT_MUTED };
                             metric_inline(ui, "TREND", &format!("{} ({:+.1}bps)", tr_lbl, s.macro_trend_bps), tr_col);
+                            let choppy = crate::strategy::is_choppy_regime(s);
+                            metric_inline(
+                                ui,
+                                "REGIME",
+                                if choppy { "CHOP (AUTO-FADE)" } else { "TREND (MOMENTUM)" },
+                                if choppy { AMBER } else { CYAN },
+                            );
                             metric_inline(ui, "REF", &format!("{:+.1}bps", s.ref_momentum_bps), if s.ref_momentum_bps > 0.5 { GREEN } else if s.ref_momentum_bps < -0.5 { RED } else { TEXT_PRI });
                             metric_inline(ui, "BASIS", &format!("{:+.1}bps", s.basis_bps), CYAN);
                             metric_inline(ui, "OBI", &format!("{:+.2}", s.obi), if s.obi > 0.15 { GREEN } else if s.obi < -0.15 { RED } else { TEXT_PRI });

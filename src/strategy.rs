@@ -435,6 +435,29 @@ pub fn calculate_position_size(
     (qty, margin_used, lev)
 }
 
+/// Returns true when the macro trend is flat/sideways (< 4.0 bps EMA-180 slope),
+/// indicating a choppy range-bound market where Mean-Reversion (Fade) outperforms Momentum.
+pub fn is_choppy_regime(snap: &MicrostructureSnapshot) -> bool {
+    snap.macro_trend_bps.abs() < 4.0
+}
+
+/// Automatically flips momentum signals to Mean-Reversion (Fade) in choppy/flat markets,
+/// while preserving trend-following Momentum when a real macro trend (>= 4.0 bps) is active.
+pub fn apply_auto_regime(snap: &MicrostructureSnapshot, raw_side: &str) -> (&'static str, bool) {
+    let is_long = raw_side.eq_ignore_ascii_case("LONG");
+    if is_choppy_regime(snap) {
+        if is_long {
+            ("SHORT", true)
+        } else {
+            ("LONG", true)
+        }
+    } else if is_long {
+        ("LONG", false)
+    } else {
+        ("SHORT", false)
+    }
+}
+
 pub fn evaluate_entry(
     cfg: &Config,
     mkt: &PerpMarket,
@@ -532,15 +555,6 @@ pub fn evaluate_entry(
         + (snap.tape_delta < -0.10) as u8;
 
     if score >= thresh {
-        if let Err(reason) = is_direction_allowed(cfg.direction_bias, snap, "LONG") {
-            return QuantSignal {
-                action: "HOLD".into(),
-                score,
-                entry_style: style.into(),
-                reason,
-                ..Default::default()
-            };
-        }
         // Block only true blow-off exhaustion tops (not normal breakout momentum!)
         if snap.rsi14 > 84.0 || snap.z_score > 2.8 || snap.basis_bps > 25.0 {
             return QuantSignal {
@@ -566,26 +580,8 @@ pub fn evaluate_entry(
                 ..Default::default()
             };
         }
-        let px = if style == "MAKER" {
-            snap.best_bid
-        } else {
-            snap.best_ask
-        };
-        return QuantSignal {
-            action: "LONG".into(),
-            score,
-            entry_style: style.into(),
-            target_price: px,
-            setup_triggered: true,
-            reason: format!(
-                "LONG confirmed ({}/4 factors | Macro {} {:+.1}bps, OBI {:+.2})",
-                bull_factors, snap.macro_trend, snap.macro_trend_bps, snap.obi
-            ),
-        };
-    }
-
-    if score <= -thresh {
-        if let Err(reason) = is_direction_allowed(cfg.direction_bias, snap, "SHORT") {
+        let (final_side, faded) = apply_auto_regime(snap, "LONG");
+        if let Err(reason) = is_direction_allowed(cfg.direction_bias, snap, final_side) {
             return QuantSignal {
                 action: "HOLD".into(),
                 score,
@@ -594,6 +590,26 @@ pub fn evaluate_entry(
                 ..Default::default()
             };
         }
+        let px = if final_side == "LONG" {
+            if style == "MAKER" { snap.best_bid } else { snap.best_ask }
+        } else {
+            if style == "MAKER" { snap.best_ask } else { snap.best_bid }
+        };
+        let tag = if faded { "AUTO-FADE CHOP" } else { "TREND MOMENTUM" };
+        return QuantSignal {
+            action: final_side.into(),
+            score,
+            entry_style: style.into(),
+            target_price: px,
+            setup_triggered: true,
+            reason: format!(
+                "{} [{}] ({}/4 factors | Macro {} {:+.1}bps, OBI {:+.2})",
+                final_side, tag, bull_factors, snap.macro_trend, snap.macro_trend_bps, snap.obi
+            ),
+        };
+    }
+
+    if score <= -thresh {
         if snap.rsi14 < 16.0 || snap.z_score < -2.8 || snap.basis_bps < -25.0 {
             return QuantSignal {
                 action: "HOLD".into(),
@@ -618,20 +634,31 @@ pub fn evaluate_entry(
                 ..Default::default()
             };
         }
-        let px = if style == "MAKER" {
-            snap.best_ask
+        let (final_side, faded) = apply_auto_regime(snap, "SHORT");
+        if let Err(reason) = is_direction_allowed(cfg.direction_bias, snap, final_side) {
+            return QuantSignal {
+                action: "HOLD".into(),
+                score,
+                entry_style: style.into(),
+                reason,
+                ..Default::default()
+            };
+        }
+        let px = if final_side == "LONG" {
+            if style == "MAKER" { snap.best_bid } else { snap.best_ask }
         } else {
-            snap.best_bid
+            if style == "MAKER" { snap.best_ask } else { snap.best_bid }
         };
+        let tag = if faded { "AUTO-FADE CHOP" } else { "TREND MOMENTUM" };
         return QuantSignal {
-            action: "SHORT".into(),
+            action: final_side.into(),
             score,
             entry_style: style.into(),
             target_price: px,
             setup_triggered: true,
             reason: format!(
-                "SHORT confirmed ({}/4 factors | RefMom {:+.1}bps, Basis {:+.1}bps, OBI {:+.2})",
-                bear_factors, snap.ref_momentum_bps, snap.basis_bps, snap.obi
+                "{} [{}] ({}/4 factors | Macro {} {:+.1}bps, OBI {:+.2})",
+                final_side, tag, bear_factors, snap.macro_trend, snap.macro_trend_bps, snap.obi
             ),
         };
     }

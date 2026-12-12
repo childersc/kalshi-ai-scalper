@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-pub const APP_VERSION: &str = "3.5.5";
+pub const APP_VERSION: &str = "3.6.0";
 
 #[derive(Debug, Clone)]
 pub struct LogEntry {
@@ -1460,8 +1460,9 @@ impl Engine {
             }
 
             if cur_pos.is_none() && (dec.action == "LONG" || dec.action == "SHORT") {
-                if let Err(reason) = strategy::is_direction_allowed(cur_cfg.direction_bias, &latest_snap, &dec.action) {
-                    eng.add_log("INFO", format!("AI {} blocked: {}", dec.action, reason));
+                let (exec_side, auto_faded) = strategy::apply_auto_regime(&latest_snap, &dec.action);
+                if let Err(reason) = strategy::is_direction_allowed(cur_cfg.direction_bias, &latest_snap, exec_side) {
+                    eng.add_log("INFO", format!("AI {} blocked: {}", exec_side, reason));
                     eng.publish_snapshot();
                     return;
                 }
@@ -1470,7 +1471,7 @@ impl Engine {
                         "INFO",
                         format!(
                             "AI {} ignored: conf {:.0}% < min {:.0}%",
-                            dec.action,
+                            exec_side,
                             dec.confidence * 100.0,
                             cur_cfg.min_ai_confidence * 100.0
                         ),
@@ -1478,12 +1479,12 @@ impl Engine {
                     eng.publish_snapshot();
                     return;
                 }
-                if cur_cfg.strategy_mode == StrategyMode::HybridAI && dec.action != quant_sig.action {
+                if cur_cfg.strategy_mode == StrategyMode::HybridAI && exec_side != quant_sig.action {
                     eng.add_log(
                         "INFO",
                         format!(
                             "Hybrid veto: AI wanted {} while quant wanted {}",
-                            dec.action, quant_sig.action
+                            exec_side, quant_sig.action
                         ),
                     );
                     eng.publish_snapshot();
@@ -1498,27 +1499,32 @@ impl Engine {
                 } else {
                     "TAKER"
                 };
-                let target_px = if quant_sig.target_price > 0.0 {
+                let target_px = if quant_sig.target_price > 0.0 && quant_sig.action == exec_side {
                     quant_sig.target_price
-                } else if dec.action == "LONG" {
+                } else if exec_side == "LONG" {
                     if style == "MAKER" { lbook.best_bid } else { lbook.best_ask }
                 } else if style == "MAKER" {
                     lbook.best_ask
                 } else {
                     lbook.best_bid
                 };
+                let trig = if auto_faded {
+                    "Ollama AI [AUTO-FADE CHOP]"
+                } else {
+                    "Ollama AI [TREND MOMENTUM]"
+                };
                 if let Err(e) = eng
                     .execute_entry(
                         &cur_cfg,
                         &lmkt,
                         &lbook,
-                        &dec.action,
+                        exec_side,
                         style,
                         target_px,
                         0.0,
                         dec.confidence,
                         &dec.reasoning,
-                        "Ollama AI confirmed scalp",
+                        trig,
                     )
                     .await
                 {
