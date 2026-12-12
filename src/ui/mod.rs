@@ -668,77 +668,82 @@ impl ScalperApp {
                             let selected = m.ticker.eq_ignore_ascii_case(&snap.config.active_ticker);
                             let starred = snap.config.is_starred(&m.ticker);
                             let enabled = snap.config.is_instrument_enabled(&m.ticker);
-                            let frame = egui::Frame::new()
-                                .fill(if enabled {
-                                    Color32::from_rgb(12, 42, 28)
-                                } else if selected {
-                                    Color32::from_rgb(24, 44, 68)
-                                } else {
-                                    BG_CARD
-                                })
-                                .corner_radius(CornerRadius::same(5))
-                                .stroke(Stroke::new(1.0_f32, if enabled { GREEN } else if selected { CYAN } else { BORDER }))
-                                .inner_margin(egui::Margin::symmetric(7, 5));
-                            let resp = frame
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        if ui
-                                            .add(
-                                                egui::Button::new(
-                                                    RichText::new(if starred { "★" } else { "☆" })
-                                                        .color(if starred { AMBER } else { TEXT_MUTED }),
-                                                )
-                                                .frame(false),
-                                            )
-                                            .on_hover_text(if starred {
-                                                "Remove from Watchlist"
-                                            } else {
-                                                "Star to add to top Watchlist tiles"
-                                            })
-                                            .clicked()
-                                        {
-                                            let t = m.ticker.clone();
-                                            let _ = self.engine.cfg_store.update(|c| c.toggle_star(&t));
-                                            self.engine.reload_clients();
-                                        }
-                                        ui.label(RichText::new(&m.ticker).strong().monospace().color(TEXT_PRI));
-                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                            ui.label(
-                                                RichText::new(format!("${:.4}", m.bid_f64()))
-                                                    .small()
-                                                    .monospace()
-                                                    .color(GREEN),
-                                            );
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(if starred { "★" } else { "☆" })
+                                                .size(15.0)
+                                                .color(if starred { AMBER } else { TEXT_MUTED }),
+                                        )
+                                        .frame(false),
+                                    )
+                                    .on_hover_text(if starred {
+                                        "Remove from Watchlist"
+                                    } else {
+                                        "Star to add to top Watchlist tiles"
+                                    })
+                                    .clicked()
+                                {
+                                    let t = m.ticker.clone();
+                                    let _ = self.engine.cfg_store.update(|c| c.toggle_star(&t));
+                                    self.engine.reload_clients();
+                                }
+
+                                let frame = egui::Frame::new()
+                                    .fill(if enabled {
+                                        Color32::from_rgb(12, 42, 28)
+                                    } else if selected {
+                                        Color32::from_rgb(24, 44, 68)
+                                    } else {
+                                        BG_CARD
+                                    })
+                                    .corner_radius(CornerRadius::same(5))
+                                    .stroke(Stroke::new(1.0_f32, if enabled { GREEN } else if selected { CYAN } else { BORDER }))
+                                    .inner_margin(egui::Margin::symmetric(7, 5));
+                                let resp = frame
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.horizontal(|ui| {
+                                            ui.label(RichText::new(&m.ticker).strong().monospace().color(TEXT_PRI));
+                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                ui.label(
+                                                    RichText::new(format!("${:.4}", m.bid_f64()))
+                                                        .small()
+                                                        .monospace()
+                                                        .color(GREEN),
+                                                );
+                                            });
                                         });
-                                    });
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new(format!("{} • {:.1}x", m.asset_class, m.leverage_estimate))
-                                                .small()
-                                                .color(TEXT_MUTED),
-                                        );
-                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                            let vol_m = m.vol_24h_usd() / 1_000_000.0;
+                                        ui.horizontal(|ui| {
                                             ui.label(
-                                                RichText::new(format!("24h ${:.1}M", vol_m))
+                                                RichText::new(format!("{} • {:.1}x", m.asset_class, m.leverage_estimate))
                                                     .small()
-                                                    .monospace()
                                                     .color(TEXT_MUTED),
                                             );
+                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                let vol_m = m.vol_24h_usd() / 1_000_000.0;
+                                                ui.label(
+                                                    RichText::new(format!("24h ${:.1}M", vol_m))
+                                                        .small()
+                                                        .monospace()
+                                                        .color(TEXT_MUTED),
+                                                );
+                                            });
                                         });
+                                    })
+                                    .response
+                                    .interact(egui::Sense::click());
+                                if resp.clicked() {
+                                    let tkr = m.ticker.clone();
+                                    let eng = self.engine.clone();
+                                    self.rt.spawn(async move {
+                                        if let Err(e) = eng.select_instrument(&tkr).await {
+                                            eng.set_toast(e.to_string(), true);
+                                        }
                                     });
-                                })
-                                .response
-                                .interact(egui::Sense::click());
-                            if resp.clicked() {
-                                let tkr = m.ticker.clone();
-                                let eng = self.engine.clone();
-                                self.rt.spawn(async move {
-                                    if let Err(e) = eng.select_instrument(&tkr).await {
-                                        eng.set_toast(e.to_string(), true);
-                                    }
-                                });
-                            }
+                                }
+                            });
                             ui.add_space(3.0);
                         }
                     });
