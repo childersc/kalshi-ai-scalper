@@ -1,6 +1,6 @@
 [package]
 name = "kalshi-ai-scalper"
-version = "3.4.10"
+version = "3.5.0"
 edition = "2021"
 description = "Native GPU-accelerated Windows AI Scalping Terminal for Kalshi Perps (/margin/*) + Local Ollama"
 
@@ -14,7 +14,7 @@ egui_plot = "0.31"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 futures-util = "0.3"
-rodio = { version = "0.20", default-features = false, features = ["symphonia-mp3"] }
+rodio = { version = "0.20", default-features = false, features = ["symphonia-mp3", "wav"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "http2"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

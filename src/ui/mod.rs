@@ -1797,21 +1797,48 @@ impl ScalperApp {
                     });
 
                     ui.separator();
-                    ui.heading("5. Neural AI Voice Alerts (Edge Neural TTS)");
+                    ui.heading("5. Voice Synth Engine (Kokoro-82M 100% Offline)");
+                    ui.label(
+                        RichText::new(
+                            "Kokoro-82M synthesizes natural human speech completely offline (falls back cleanly while installing).",
+                        )
+                        .small()
+                        .color(TEXT_MUTED),
+                    );
                     ui.checkbox(
                         &mut self.settings_draft.voice_enabled,
                         "Enable Neural AI Voice Alerts (Trade opens, Win/Loss P&L, Stop-Loss/Kill Switch, High-Conf AI & Updates)",
                     );
+                    ui.horizontal(|ui| {
+                        ui.label("Voice Synth Engine:");
+                        let eng_label = crate::voice::AVAILABLE_ENGINES
+                            .iter()
+                            .find(|(id, _)| *id == self.settings_draft.voice_engine)
+                            .map(|(_, lbl)| *lbl)
+                            .unwrap_or("Kokoro-82M Neural Human Voice (100% Offline)");
+                        egui::ComboBox::from_id_salt("voice_engine_select")
+                            .selected_text(eng_label)
+                            .width(320.0)
+                            .show_ui(ui, |ui| {
+                                for (id, label) in crate::voice::AVAILABLE_ENGINES {
+                                    ui.selectable_value(
+                                        &mut self.settings_draft.voice_engine,
+                                        (*id).to_string(),
+                                        *label,
+                                    );
+                                }
+                            });
+                    });
                     ui.horizontal(|ui| {
                         ui.label("Neural Voice:");
                         let current_label = crate::voice::AVAILABLE_VOICES
                             .iter()
                             .find(|(id, _)| *id == self.settings_draft.voice_name)
                             .map(|(_, lbl)| *lbl)
-                            .unwrap_or(self.settings_draft.voice_name.as_str());
+                            .unwrap_or("Heart (US Female — Warm Studio)");
                         egui::ComboBox::from_id_salt("neural_voice_select")
                             .selected_text(current_label)
-                            .width(260.0)
+                            .width(230.0)
                             .show_ui(ui, |ui| {
                                 for (id, label) in crate::voice::AVAILABLE_VOICES {
                                     ui.selectable_value(
@@ -1828,6 +1855,7 @@ impl ScalperApp {
                         );
                         if ui.button("🔊 Test Voice").clicked() {
                             let _ = self.engine.cfg_store.update(|c| {
+                                c.voice_engine = self.settings_draft.voice_engine.clone();
                                 c.voice_name = self.settings_draft.voice_name.clone();
                                 c.voice_volume = self.settings_draft.voice_volume;
                             });
@@ -1835,6 +1863,14 @@ impl ScalperApp {
                             self.engine.set_toast("Playing Neural AI Voice test...", false);
                         }
                     });
+                    let vstatus = self.engine.voice_status();
+                    if !vstatus.is_empty() {
+                        ui.label(
+                            RichText::new(vstatus)
+                                .small()
+                                .color(if self.engine.voice_last_error().is_empty() { CYAN } else { AMBER }),
+                        );
+                    }
                     let verr = self.engine.voice_last_error();
                     if !verr.is_empty() {
                         ui.label(

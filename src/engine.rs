@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-pub const APP_VERSION: &str = "3.4.10";
+pub const APP_VERSION: &str = "3.5.0";
 
 #[derive(Debug, Clone)]
 pub struct LogEntry {
@@ -243,7 +243,7 @@ impl Engine {
             return;
         }
         if let Some(v) = &self.voice {
-            v.speak(text, cfg.voice_name, cfg.voice_volume);
+            v.speak(text, cfg.voice_engine, cfg.voice_name, cfg.voice_volume);
         }
     }
 
@@ -252,10 +252,18 @@ impl Engine {
         if let Some(v) = &self.voice {
             v.speak(
                 "Kalshi Perps AI Scalper neural voice alerts are online and ready.",
+                cfg.voice_engine,
                 cfg.voice_name,
                 cfg.voice_volume,
             );
         }
+    }
+
+    pub fn voice_status(&self) -> String {
+        self.voice
+            .as_ref()
+            .map(|v| v.status_text())
+            .unwrap_or_default()
     }
 
     pub fn voice_last_error(&self) -> String {

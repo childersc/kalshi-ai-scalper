@@ -131,8 +131,9 @@ pub struct Config {
     pub max_daily_loss_usd: f64,
     pub max_consecutive_losses: usize,
 
-    // Neural AI Voice Alerts (Edge Neural TTS)
+    // Neural AI Voice Alerts (Kokoro-82M Offline / Online Fallback)
     pub voice_enabled: bool,
+    pub voice_engine: String, // "kokoro" or "online"
     pub voice_name: String,
     pub voice_volume: f32,
 
@@ -185,8 +186,9 @@ impl Default for Config {
             max_consecutive_losses: 4,
 
             voice_enabled: true,
-            voice_name: "en-US-ChristopherNeural".to_string(),
-            voice_volume: 0.85,
+            voice_engine: "kokoro".to_string(),
+            voice_name: "af_heart".to_string(),
+            voice_volume: 0.90,
 
             auto_resume_bot: false,
         }
