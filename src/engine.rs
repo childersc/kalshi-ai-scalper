@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-pub const APP_VERSION: &str = "3.4.9";
+pub const APP_VERSION: &str = "3.4.10";
 
 #[derive(Debug, Clone)]
 pub struct LogEntry {
@@ -1950,6 +1950,9 @@ impl Engine {
         }
 
         let kc = self.inner.read().unwrap().kalshi_client.clone();
+        // Note: Kalshi /margin/orders rejects post_only=true combined with reduce_only=true with `invalid_order`.
+        // Because tp_px is placed strictly outside the spread (+take_profit_bps away), a GTC reduce_only
+        // limit order rests passively on the book and fills as a 2 bps MAKER order!
         let req = CreateMarginOrderRequest {
             client_order_id: cid.clone(),
             ticker: pos.ticker.clone(),
@@ -1958,7 +1961,7 @@ impl Engine {
             price: kalshi::format_price_for_tick(tp_px, tick_size),
             time_in_force: "good_till_canceled".into(),
             self_trade_prevention_type: "taker_at_cross".into(),
-            post_only: true,
+            post_only: false,
             cancel_order_on_pause: true,
             reduce_only: true,
             expiration_time: None,
