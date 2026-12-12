@@ -1060,6 +1060,102 @@ impl ScalperApp {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(BG_CANVAS).inner_margin(egui::Margin::same(8)))
             .show(ctx, |ui| {
+                // --- HIGH-VISIBILITY LIVE TRADE PROFIT / LOSS BANNER ---
+                let active_pos = snap
+                    .open_positions
+                    .iter()
+                    .find(|p| p.ticker.eq_ignore_ascii_case(&snap.config.active_ticker))
+                    .or_else(|| snap.open_positions.first());
+
+                if let Some(pos) = active_pos {
+                    let in_profit = pos.unrealized_pnl_usd >= 0.0;
+                    let accent = if in_profit { GREEN } else { RED };
+                    let bg = if in_profit {
+                        Color32::from_rgb(10, 48, 30)
+                    } else {
+                        Color32::from_rgb(56, 15, 22)
+                    };
+                    let move_bps = pos.unrealized_bps;
+                    let held = (Utc::now() - pos.opened_at).num_seconds().max(0) as f64;
+                    let rem = (snap.config.max_hold_seconds as f64 - held).max(0.0);
+
+                    egui::Frame::new()
+                        .fill(bg)
+                        .corner_radius(CornerRadius::same(8))
+                        .stroke(Stroke::new(2.0_f32, accent))
+                        .inner_margin(egui::Margin::symmetric(12, 8))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(if in_profit { "▲ IN PROFIT" } else { "▼ IN LOSS" })
+                                        .strong()
+                                        .size(16.0)
+                                        .color(accent),
+                                );
+                                ui.separator();
+                                ui.label(
+                                    RichText::new(format!("{} {:.2} {}", pos.side, pos.qty, pos.ticker))
+                                        .strong()
+                                        .size(14.0)
+                                        .color(TEXT_PRI),
+                                );
+                                ui.separator();
+                                ui.label(
+                                    RichText::new(format!(
+                                        "${:+.4}  ({:+.1} bps)",
+                                        pos.unrealized_pnl_usd, move_bps
+                                    ))
+                                    .strong()
+                                    .monospace()
+                                    .size(17.0)
+                                    .color(accent),
+                                );
+
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    let close_btn = egui::Button::new(
+                                        RichText::new("Close Now").strong().color(Color32::BLACK),
+                                    )
+                                    .fill(accent);
+                                    if ui.add(close_btn).clicked() {
+                                        let eng = self.engine.clone();
+                                        let tkr = pos.ticker.clone();
+                                        self.rt.spawn(async move {
+                                            if let Err(e) = eng
+                                                .manual_close_position(&tkr, "Manual close from live P&L banner")
+                                                .await
+                                            {
+                                                eng.set_toast(format!("Close error: {}", e), true);
+                                            }
+                                        });
+                                    }
+                                    ui.label(
+                                        RichText::new(format!("⏱ {}", fmt_mmss(rem)))
+                                            .strong()
+                                            .monospace()
+                                            .size(13.0)
+                                            .color(if rem <= 15.0 { RED } else { TEXT_PRI }),
+                                    );
+                                });
+                            });
+
+                            // Visual SL -> Entry -> TP progress bar
+                            let sl = snap.config.stop_loss_bps.max(1.0);
+                            let tp = snap.config.take_profit_bps.max(1.0);
+                            let frac = ((move_bps + sl) / (sl + tp)).clamp(0.0, 1.0) as f32;
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(format!("SL -{:.0} bps", sl)).small().monospace().color(RED));
+                                ui.add(
+                                    egui::ProgressBar::new(frac)
+                                        .desired_height(8.0)
+                                        .fill(accent),
+                                );
+                                ui.label(RichText::new(format!("TP +{:.0} bps", tp)).small().monospace().color(GREEN));
+                            });
+                        });
+                    ui.add_space(6.0);
+                }
+
                 // --- CHART HEADER ---
                 ui.horizontal(|ui| {
                     let title = snap
@@ -1094,10 +1190,15 @@ impl ScalperApp {
 
                 // --- 60 FPS NATIVE GPU PLOT ---
                 let chart_h = (ui.available_height() * 0.50).max(200.0);
+                let chart_stroke = match active_pos {
+                    Some(p) if p.unrealized_pnl_usd >= 0.0 => Stroke::new(2.0_f32, GREEN),
+                    Some(_) => Stroke::new(2.0_f32, RED),
+                    None => Stroke::new(1.0_f32, BORDER),
+                };
                 egui::Frame::new()
                     .fill(BG_PANEL)
                     .corner_radius(CornerRadius::same(6))
-                    .stroke(Stroke::new(1.0_f32, BORDER))
+                    .stroke(chart_stroke)
                     .inner_margin(egui::Margin::same(6))
                     .show(ui, |ui| {
                         match self.chart_tab {
