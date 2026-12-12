@@ -1309,7 +1309,7 @@ impl ScalperApp {
                                             .striped(true)
                                             .spacing([12.0, 4.0])
                                             .show(ui, |ui| {
-                                                for h in ["Result", "Perp", "Side", "Qty", "Entry → Exit", "Move", "Hold", "Fees", "Net P&L", "Exit Reason"] {
+                                                for h in ["Date/Time", "Result", "Perp", "Side", "Qty", "Entry → Exit", "Move", "Hold", "Fees", "Net P&L", "Exit Reason"] {
                                                     ui.label(RichText::new(h).small().strong().color(TEXT_MUTED));
                                                 }
                                                 ui.end_row();
@@ -1319,6 +1319,12 @@ impl ScalperApp {
                                                         "LOSS" => RED,
                                                         _ => AMBER,
                                                     };
+                                                    let local_ts = t
+                                                        .closed_at
+                                                        .with_timezone(&chrono::Local)
+                                                        .format("%m/%d %H:%M:%S")
+                                                        .to_string();
+                                                    ui.label(RichText::new(local_ts).small().monospace().color(TEXT_MUTED));
                                                     ui.label(RichText::new(&t.result).small().strong().monospace().color(rc));
                                                     ui.label(RichText::new(&t.ticker).small().monospace());
                                                     ui.label(RichText::new(&t.side).small().monospace().color(if t.side == "LONG" { GREEN } else { RED }));
@@ -1336,12 +1342,17 @@ impl ScalperApp {
                                 }
                                 BottomTab::Executions => {
                                     egui::Grid::new("execs_grid").striped(true).spacing([10.0, 4.0]).show(ui, |ui| {
-                                        for h in ["Time", "Mode", "Action", "Perp", "Side", "Style", "Qty", "Price", "Fee", "Reason"] {
+                                        for h in ["Date/Time", "Mode", "Action", "Perp", "Side", "Style", "Qty", "Price", "Fee", "Reason"] {
                                             ui.label(RichText::new(h).small().strong().color(TEXT_MUTED));
                                         }
                                         ui.end_row();
                                         for e in &snap.recent_executions {
-                                            ui.label(RichText::new(e.timestamp.format("%H:%M:%S").to_string()).small().monospace());
+                                            let local_ts = e
+                                                .timestamp
+                                                .with_timezone(&chrono::Local)
+                                                .format("%m/%d %H:%M:%S")
+                                                .to_string();
+                                            ui.label(RichText::new(local_ts).small().monospace().color(TEXT_MUTED));
                                             ui.label(RichText::new(&e.mode).small().monospace());
                                             ui.label(RichText::new(&e.action).small().monospace());
                                             ui.label(RichText::new(&e.ticker).small().monospace());
@@ -1383,7 +1394,7 @@ impl ScalperApp {
                                         ui.label(
                                             RichText::new(format!(
                                                 "[{}] [{}] {}",
-                                                l.ts.format("%H:%M:%S"),
+                                                l.ts.with_timezone(&chrono::Local).format("%m/%d %H:%M:%S"),
                                                 l.level,
                                                 l.message
                                             ))
