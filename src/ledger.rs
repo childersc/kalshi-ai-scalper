@@ -70,6 +70,8 @@ pub struct ClosedTrade {
     pub hold_seconds: f64,
     pub entry_reason: String,
     pub exit_reason: String,
+    #[serde(default)]
+    pub exit_style: String, // MAKER, TAKER, SYNC
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -343,6 +345,7 @@ impl Ledger {
                 hold_seconds: hold_sec.max(0.0),
                 entry_reason: pos.trigger_reason.clone(),
                 exit_reason: rec.trigger_reason.clone(),
+                exit_style: rec.style.clone(),
             };
 
             d.closed_trades.insert(0, closed.clone());

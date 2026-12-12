@@ -1425,7 +1425,7 @@ impl ScalperApp {
                                             .striped(true)
                                             .spacing([12.0, 4.0])
                                             .show(ui, |ui| {
-                                                for h in ["Date/Time", "Result", "Perp", "Side", "Qty", "Entry → Exit", "Move", "Hold", "Fees", "Net P&L", "Exit Reason"] {
+                                                for h in ["Date/Time", "Result", "Perp", "Side", "Exit Type", "Qty", "Entry → Exit", "Move", "Hold", "Fees", "Net P&L", "Exit Reason"] {
                                                     ui.label(RichText::new(h).small().strong().color(TEXT_MUTED));
                                                 }
                                                 ui.end_row();
@@ -1440,10 +1440,23 @@ impl ScalperApp {
                                                         .with_timezone(&chrono::Local)
                                                         .format("%m/%d %H:%M:%S")
                                                         .to_string();
+                                                    let exit_style = if !t.exit_style.is_empty() {
+                                                        t.exit_style.as_str()
+                                                    } else if t.exit_reason.to_lowercase().contains("maker") {
+                                                        "MAKER"
+                                                    } else {
+                                                        "TAKER"
+                                                    };
+                                                    let style_col = if exit_style.eq_ignore_ascii_case("MAKER") {
+                                                        CYAN
+                                                    } else {
+                                                        AMBER
+                                                    };
                                                     ui.label(RichText::new(local_ts).small().monospace().color(TEXT_MUTED));
                                                     ui.label(RichText::new(&t.result).small().strong().monospace().color(rc));
                                                     ui.label(RichText::new(&t.ticker).small().monospace());
                                                     ui.label(RichText::new(&t.side).small().monospace().color(if t.side == "LONG" { GREEN } else { RED }));
+                                                    ui.label(RichText::new(exit_style).small().strong().monospace().color(style_col));
                                                     ui.label(RichText::new(format!("{:.2}", t.qty)).small().monospace());
                                                     ui.label(RichText::new(format!("${:.4} → ${:.4}", t.entry_price, t.exit_price)).small().monospace());
                                                     ui.label(RichText::new(format!("{:+.1}bps", t.move_bps)).small().monospace().color(if t.move_bps >= 0.0 { GREEN } else { RED }));
