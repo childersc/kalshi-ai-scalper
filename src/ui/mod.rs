@@ -586,6 +586,8 @@ impl ScalperApp {
     fn render_left_panel(&mut self, ctx: &egui::Context, snap: &AppSnapshot) {
         egui::SidePanel::left("left_panel")
             .default_width(275.0)
+            .min_width(220.0)
+            .max_width(300.0)
             .min_width(240.0)
             .frame(
                 egui::Frame::new()
@@ -703,7 +705,6 @@ impl ScalperApp {
                                     .inner_margin(egui::Margin::symmetric(7, 5));
                                 let resp = frame
                                     .show(ui, |ui| {
-                                        ui.set_width(ui.available_width());
                                         ui.horizontal(|ui| {
                                             ui.label(RichText::new(&m.ticker).strong().monospace().color(TEXT_PRI));
                                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
