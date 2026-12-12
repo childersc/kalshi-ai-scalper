@@ -1,6 +1,6 @@
 [package]
 name = "kalshi-ai-scalper"
-version = "3.4.5"
+version = "3.4.6"
 edition = "2021"
 description = "Native GPU-accelerated Windows AI Scalping Terminal for Kalshi Perps (/margin/*) + Local Ollama"
 

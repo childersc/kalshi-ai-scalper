@@ -1148,8 +1148,10 @@ impl ScalperApp {
                             ui.add_space(4.0);
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new(format!("SL -{:.0} bps", sl)).small().monospace().color(RED));
+                                let bar_w = (ui.available_width() - 85.0).max(60.0);
                                 ui.add(
                                     egui::ProgressBar::new(frac)
+                                        .desired_width(bar_w)
                                         .desired_height(8.0)
                                         .fill(accent),
                                 );
