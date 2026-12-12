@@ -413,17 +413,15 @@ pub fn calculate_position_size(
     mkt: &PerpMarket,
     price: f64,
     available_cash_usd: f64,
-    current_locked_margin_usd: f64,
+    _current_locked_margin_usd: f64,
 ) -> (f64, f64, f64) {
     if price <= 0.0 || available_cash_usd <= 0.25 {
         return (0.0, 0.0, 1.0);
     }
     let lev = effective_leverage(cfg, Some(mkt));
-    let rem_total = (cfg.max_total_margin_usd - current_locked_margin_usd).max(0.0);
-    let margin_budget = cfg
-        .max_margin_per_trade_usd
-        .min(rem_total)
-        .min(available_cash_usd * 0.90);
+    // Always size dynamically from LIVE available equity (1%..=100%, with 2% fee cushion)
+    let pct = cfg.equity_pct_per_trade.clamp(1.0, 100.0) / 100.0;
+    let margin_budget = available_cash_usd * pct * 0.98;
     if margin_budget <= 0.20 {
         return (0.0, 0.0, lev);
     }
@@ -731,10 +729,23 @@ pub fn evaluate_position_exit(
         };
     }
 
-    // Smart max-hold time-stop: close stalled/losing trades at max_hold_seconds; let strong winners ride on trail!
+    // Smart max-hold time-stop: close stalled/losing trades at max_hold_seconds;
+    // let strong winners ride in Overtime (up to 1.5x) with an automatic 6 bps Overtime Profit-Lock!
     if cfg.max_hold_seconds > 0 && pos.hold_seconds >= cfg.max_hold_seconds as f64 {
         let hard_cap = (cfg.max_hold_seconds as f64) * 1.5;
         let riding_winner = pnl_bps >= trail_arm && pos.hold_seconds < hard_cap;
+        if riding_winner && (pos.best_favorable_bps - pnl_bps) >= 6.0 {
+            return ExitDecision {
+                should_exit: true,
+                exit_price: exit_px,
+                use_taker: true,
+                unrealized_bps: pnl_bps,
+                reason: format!(
+                    "Overtime profit-lock (peak {:+.1} -> {:+.1} bps)",
+                    pos.best_favorable_bps, pnl_bps
+                ),
+            };
+        }
         if !riding_winner {
             return ExitDecision {
                 should_exit: true,

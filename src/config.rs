@@ -124,6 +124,7 @@ pub struct Config {
 
     // $12 Micro-Bankroll Margin Risk Guardrails
     pub starting_bankroll_usd: f64,
+    pub equity_pct_per_trade: f64,
     pub max_margin_per_trade_usd: f64,
     pub max_total_margin_usd: f64,
     pub max_leverage: f64,
@@ -176,6 +177,7 @@ impl Default for Config {
             default_taker_fee_bps: 12.0,
 
             starting_bankroll_usd: 12.0,
+            equity_pct_per_trade: 50.0,
             max_margin_per_trade_usd: 3.0,
             max_total_margin_usd: 8.0,
             max_leverage: 3.0,
@@ -219,6 +221,7 @@ impl Config {
         if self.starting_bankroll_usd <= 0.0 {
             self.starting_bankroll_usd = 12.0;
         }
+        self.equity_pct_per_trade = self.equity_pct_per_trade.clamp(1.0, 100.0);
         if self.max_margin_per_trade_usd <= 0.0 {
             self.max_margin_per_trade_usd = 3.0;
         }

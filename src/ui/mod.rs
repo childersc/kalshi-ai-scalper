@@ -1131,12 +1131,22 @@ impl ScalperApp {
                                             }
                                         });
                                     }
+                                    let (timer_txt, timer_col) = if held >= snap.config.max_hold_seconds as f64 {
+                                        let ot_cap = (snap.config.max_hold_seconds as f64) * 1.5;
+                                        let ot_rem = (ot_cap - held).max(0.0);
+                                        (format!("⏱ OT {}", fmt_mmss(ot_rem)), AMBER)
+                                    } else {
+                                        (
+                                            format!("⏱ {}", fmt_mmss(rem)),
+                                            if rem <= 15.0 { RED } else { TEXT_PRI },
+                                        )
+                                    };
                                     ui.label(
-                                        RichText::new(format!("⏱ {}", fmt_mmss(rem)))
+                                        RichText::new(timer_txt)
                                             .strong()
                                             .monospace()
                                             .size(13.0)
-                                            .color(if rem <= 15.0 { RED } else { TEXT_PRI }),
+                                            .color(timer_col),
                                     );
                                 });
                             });
@@ -1695,8 +1705,13 @@ impl ScalperApp {
                     egui::Grid::new("settings_risk_grid").spacing([12.0, 6.0]).show(ui, |ui| {
                         ui.label("Starting Bankroll ($):");
                         ui.add(egui::DragValue::new(&mut self.settings_draft.starting_bankroll_usd).speed(0.5).range(1.0..=100000.0));
-                        ui.label("Max Margin/Trade ($):");
-                        ui.add(egui::DragValue::new(&mut self.settings_draft.max_margin_per_trade_usd).speed(0.25).range(0.5..=50000.0));
+                        ui.label("Live Equity / Trade (%):");
+                        ui.add(
+                            egui::DragValue::new(&mut self.settings_draft.equity_pct_per_trade)
+                                .speed(1.0)
+                                .range(1.0..=100.0)
+                                .suffix("%"),
+                        );
                         ui.end_row();
 
                         ui.label("Max Total Margin ($):");
