@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-pub const APP_VERSION: &str = "3.5.0";
+pub const APP_VERSION: &str = "3.5.1";
 
 #[derive(Debug, Clone)]
 pub struct LogEntry {
@@ -1802,9 +1802,124 @@ impl Engine {
             return Ok(());
         }
 
-        // DEMO / LIVE reduce_only IOC exit with generous 15 bps / 5-tick slippage cushion
+        // DEMO / LIVE: Maker-First Exit when Prefer Maker Orders is enabled (saves 10 bps = 3.5x cheaper fees!)
         let kc = self.inner.read().unwrap().kalshi_client.clone();
         let tick = kalshi::parse_f64(tick_size).max(0.0001);
+        let allow_maker_exit = cfg.prefer_maker_orders && !reason.contains("Kill Switch");
+        if allow_maker_exit {
+            let maker_px = {
+                let g = self.inner.read().unwrap();
+                let ob_px = g
+                    .active_book
+                    .as_ref()
+                    .filter(|b| b.ticker.eq_ignore_ascii_case(&pos.ticker))
+                    .map(|b| if book_side == "ask" { b.best_ask } else { b.best_bid })
+                    .unwrap_or(0.0);
+                if ob_px > 0.0 {
+                    kalshi::snap_tick(ob_px, tick_size)
+                } else if book_side == "ask" {
+                    kalshi::snap_tick(price + tick, tick_size)
+                } else {
+                    kalshi::snap_tick((price - tick).max(tick), tick_size)
+                }
+            };
+            let maker_cid = kalshi::new_client_order_id();
+            let maker_req = CreateMarginOrderRequest {
+                client_order_id: maker_cid.clone(),
+                ticker: pos.ticker.clone(),
+                side: book_side.into(),
+                count: kalshi::format_count(pos.qty),
+                price: kalshi::format_price_for_tick(maker_px, tick_size),
+                time_in_force: "good_till_canceled".into(),
+                self_trade_prevention_type: "taker_at_cross".into(),
+                post_only: false,
+                cancel_order_on_pause: true,
+                reduce_only: true,
+                expiration_time: None,
+                market_version: mkt.and_then(|m| if m.market_version > 0 { Some(m.market_version) } else { None }),
+                subaccount: if cfg.use_subaccount > 0 { Some(cfg.use_subaccount) } else { None },
+            };
+            if let Ok(mresp) = kc.create_margin_order(&maker_req).await {
+                let mut fqty = kalshi::parse_f64(&mresp.fill_count);
+                let mut avg_px = {
+                    let p = kalshi::parse_f64(&mresp.average_fill_price);
+                    if p > 0.0 { p } else { maker_px }
+                };
+                let mut mfee = kalshi::parse_f64(&mresp.average_fee_paid) * fqty;
+
+                // Poll fills for up to 6 seconds (12 x 500ms) to let the passive 2 bps Maker exit fill
+                if fqty < pos.qty - 0.001 {
+                    for _ in 0..12 {
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        if let Ok(fills) = kc.get_margin_fills(&pos.ticker, 15).await {
+                            let matching: Vec<_> = fills
+                                .into_iter()
+                                .filter(|f| f.order_id == mresp.order_id)
+                                .collect();
+                            let sum_q: f64 = matching.iter().map(|f| kalshi::parse_f64(&f.count)).sum();
+                            if sum_q > 0.0 {
+                                let sum_notional: f64 = matching
+                                    .iter()
+                                    .map(|f| kalshi::parse_f64(&f.count) * kalshi::parse_f64(&f.price))
+                                    .sum();
+                                fqty = sum_q;
+                                avg_px = sum_notional / sum_q;
+                                mfee = matching.iter().map(|f| kalshi::parse_f64(&f.fee)).sum();
+                                if fqty >= pos.qty - 0.001 {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let _ = kc.cancel_margin_order(&mresp.order_id).await;
+                }
+
+                if fqty >= pos.qty - 0.001 {
+                    if mfee == 0.0 {
+                        mfee = kalshi::estimate_perp_fee_usd(fqty, avg_px, maker_bps);
+                    }
+                    let closed = self.ledger.record_close(ExecutionRecord {
+                        id: String::new(),
+                        timestamp: Utc::now(),
+                        mode: cfg.mode.as_str().into(),
+                        action: "CLOSE".into(),
+                        order_id: mresp.order_id,
+                        client_order_id: maker_cid,
+                        ticker: pos.ticker.clone(),
+                        side: pos.side.clone(),
+                        book_side: book_side.into(),
+                        style: "MAKER".into(),
+                        qty: fqty,
+                        price: avg_px,
+                        notional_usd: fqty * avg_px,
+                        leverage: pos.leverage,
+                        fee_usd: mfee,
+                        ai_confidence: 0.0,
+                        ai_reason: String::new(),
+                        trigger_reason: format!("Maker exit ({})", reason),
+                    })?;
+                    self.add_log(
+                        "TRADE",
+                        format!(
+                            "[{}] 🎯 MAKER CLOSE {} {:.2} {} @ ${:.4} ({:+.1} bps) | {} Net ${:+.4} | {}",
+                            cfg.mode.as_str(),
+                            pos.side,
+                            closed.qty,
+                            pos.ticker,
+                            avg_px,
+                            closed.move_bps,
+                            closed.result,
+                            closed.net_pnl_usd,
+                            reason
+                        ),
+                    );
+                    self.speak_trade_close(&pos.ticker, reason, closed.net_pnl_usd);
+                    return Ok(());
+                }
+            }
+        }
+
+        // Fallback: DEMO / LIVE reduce_only IOC exit with generous 15 bps / 5-tick slippage cushion
         let cushion = (tick * 5.0).max(price * 0.0015);
         let limit_px = if book_side == "ask" {
             kalshi::snap_tick((price - cushion).max(tick), tick_size)
