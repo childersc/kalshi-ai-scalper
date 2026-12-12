@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-pub const APP_VERSION: &str = "3.5.1";
+pub const APP_VERSION: &str = "3.5.2";
 
 #[derive(Debug, Clone)]
 pub struct LogEntry {
@@ -1835,7 +1835,7 @@ impl Engine {
                 post_only: false,
                 cancel_order_on_pause: true,
                 reduce_only: true,
-                expiration_time: None,
+                expiration_time: Some((Utc::now() + chrono::Duration::seconds(30)).timestamp()),
                 market_version: mkt.and_then(|m| if m.market_version > 0 { Some(m.market_version) } else { None }),
                 subaccount: if cfg.use_subaccount > 0 { Some(cfg.use_subaccount) } else { None },
             };
@@ -2087,7 +2087,9 @@ impl Engine {
             post_only: false,
             cancel_order_on_pause: true,
             reduce_only: true,
-            expiration_time: None,
+            expiration_time: Some(
+                (Utc::now() + chrono::Duration::seconds((cfg.max_hold_seconds.max(60) as i64) * 2)).timestamp(),
+            ),
             market_version: mkt.and_then(|m| if m.market_version > 0 { Some(m.market_version) } else { None }),
             subaccount: if cfg.use_subaccount > 0 { Some(cfg.use_subaccount) } else { None },
         };
