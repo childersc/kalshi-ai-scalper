@@ -111,6 +111,7 @@ impl eframe::App for ScalperApp {
 
         self.render_top_bar(ctx, &snap);
         self.render_kpi_bar(ctx, &snap);
+        self.render_watchlist_bar(ctx, &snap);
         self.render_left_panel(ctx, &snap);
         self.render_right_panel(ctx, &snap);
         self.render_center_panel(ctx, &snap);
@@ -439,6 +440,149 @@ impl ScalperApp {
             });
     }
 
+    fn render_watchlist_bar(&mut self, ctx: &egui::Context, snap: &AppSnapshot) {
+        let wl = &snap.config.watchlist;
+        if wl.is_empty() {
+            return;
+        }
+        let enabled_count = snap.config.enabled_instruments.len();
+        let per_ea = if enabled_count > 0 {
+            snap.stats.equity_usd / enabled_count as f64
+        } else {
+            snap.stats.equity_usd
+        };
+
+        egui::TopBottomPanel::top("watchlist_bar")
+            .frame(
+                egui::Frame::new()
+                    .fill(BG_CANVAS)
+                    .inner_margin(egui::Margin::symmetric(10, 4)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("★ WATCHLIST")
+                            .small()
+                            .strong()
+                            .color(AMBER),
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "({} active • ${:.2}/ea equity split • click ON/OFF to toggle multi-scan)",
+                            enabled_count, per_ea
+                        ))
+                        .small()
+                        .color(TEXT_MUTED),
+                    );
+                });
+                ui.add_space(3.0);
+
+                for row in wl.chunks(10) {
+                    let cols_n = row.len();
+                    ui.columns(cols_n, |cols| {
+                        for (idx, tkr) in row.iter().enumerate() {
+                            let is_enabled = snap.config.is_instrument_enabled(tkr);
+                            let is_active = snap.config.active_ticker.eq_ignore_ascii_case(tkr);
+                            let open_pos = snap
+                                .open_positions
+                                .iter()
+                                .find(|p| p.ticker.eq_ignore_ascii_case(tkr));
+                            let price_txt = snap
+                                .all_markets
+                                .iter()
+                                .find(|m| m.ticker.eq_ignore_ascii_case(tkr))
+                                .map(|m| {
+                                    let p = m.bid_f64();
+                                    if p > 0.0 { format!("${:.4}", p) } else { "-".into() }
+                                })
+                                .unwrap_or_else(|| "-".into());
+
+                            let fill = if is_enabled {
+                                Color32::from_rgb(12, 48, 30)
+                            } else {
+                                BG_CARD
+                            };
+                            let border = if is_enabled {
+                                GREEN
+                            } else if is_active {
+                                CYAN
+                            } else {
+                                BORDER
+                            };
+
+                            egui::Frame::new()
+                                .fill(fill)
+                                .corner_radius(CornerRadius::same(6))
+                                .stroke(Stroke::new(if is_active { 2.0_f32 } else { 1.0_f32 }, border))
+                                .inner_margin(egui::Margin::symmetric(6, 4))
+                                .show(&mut cols[idx], |ui| {
+                                    ui.horizontal(|ui| {
+                                        let short_tkr = tkr
+                                            .trim_start_matches("KX")
+                                            .trim_end_matches("PERP");
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new(short_tkr)
+                                                        .small()
+                                                        .strong()
+                                                        .color(if is_enabled { GREEN } else { TEXT_PRI }),
+                                                )
+                                                .frame(false),
+                                            )
+                                            .on_hover_text(format!("Click to view {} chart", tkr))
+                                            .clicked()
+                                        {
+                                            let eng = self.engine.clone();
+                                            let t = tkr.clone();
+                                            self.rt.spawn(async move {
+                                                let _ = eng.select_instrument(&t).await;
+                                            });
+                                        }
+                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                            let toggle_btn = egui::Button::new(
+                                                RichText::new(if is_enabled { "ON" } else { "OFF" })
+                                                    .small()
+                                                    .strong()
+                                                    .color(if is_enabled { Color32::BLACK } else { TEXT_MUTED }),
+                                            )
+                                            .fill(if is_enabled { GREEN } else { BG_PANEL });
+                                            if ui
+                                                .add(toggle_btn)
+                                                .on_hover_text(if is_enabled {
+                                                    "Enabled for multi-instrument scanning — click to disable"
+                                                } else {
+                                                    "Disabled — click to enable concurrent scanning"
+                                                })
+                                                .clicked()
+                                            {
+                                                let t = tkr.clone();
+                                                let _ = self.engine.cfg_store.update(|c| c.toggle_instrument_enabled(&t));
+                                                self.engine.reload_clients();
+                                            }
+                                        });
+                                    });
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new(price_txt).small().monospace().color(TEXT_MUTED));
+                                        if let Some(pos) = open_pos {
+                                            let pcol = if pos.unrealized_pnl_usd >= 0.0 { GREEN } else { RED };
+                                            ui.label(
+                                                RichText::new(format!("{} {:+.1}b", &pos.side[..1], pos.unrealized_bps))
+                                                    .small()
+                                                    .strong()
+                                                    .monospace()
+                                                    .color(pcol),
+                                            );
+                                        }
+                                    });
+                                });
+                        }
+                    });
+                    ui.add_space(3.0);
+                }
+            });
+    }
+
     fn render_left_panel(&mut self, ctx: &egui::Context, snap: &AppSnapshot) {
         egui::SidePanel::left("left_panel")
             .default_width(275.0)
@@ -472,6 +616,7 @@ impl ScalperApp {
                 ui.horizontal_wrapped(|ui| {
                     for (label, cls) in [
                         ("Top", ""),
+                        ("★ Starred", "STARRED"),
                         ("Crypto", "Crypto"),
                         ("Equities", "Equities"),
                         ("Indices", "Indices"),
@@ -507,22 +652,55 @@ impl ScalperApp {
                     .max_height(list_h)
                     .show(ui, |ui| {
                         for m in snap.all_markets.iter().filter(|m| {
-                            (self.asset_filter.is_empty()
-                                || m.asset_class.eq_ignore_ascii_case(&self.asset_filter))
+                            let class_ok = if self.asset_filter.is_empty() {
+                                true
+                            } else if self.asset_filter == "STARRED" {
+                                snap.config.is_starred(&m.ticker)
+                            } else {
+                                m.asset_class.eq_ignore_ascii_case(&self.asset_filter)
+                            };
+                            class_ok
                                 && (q.is_empty()
                                     || m.ticker.to_lowercase().contains(&q)
                                     || m.title.to_lowercase().contains(&q)
                                     || m.underlying_ticker.to_lowercase().contains(&q))
                         }).take(80) {
                             let selected = m.ticker.eq_ignore_ascii_case(&snap.config.active_ticker);
+                            let starred = snap.config.is_starred(&m.ticker);
+                            let enabled = snap.config.is_instrument_enabled(&m.ticker);
                             let frame = egui::Frame::new()
-                                .fill(if selected { Color32::from_rgb(24, 44, 68) } else { BG_CARD })
+                                .fill(if enabled {
+                                    Color32::from_rgb(12, 42, 28)
+                                } else if selected {
+                                    Color32::from_rgb(24, 44, 68)
+                                } else {
+                                    BG_CARD
+                                })
                                 .corner_radius(CornerRadius::same(5))
-                                .stroke(Stroke::new(1.0_f32, if selected { CYAN } else { BORDER }))
+                                .stroke(Stroke::new(1.0_f32, if enabled { GREEN } else if selected { CYAN } else { BORDER }))
                                 .inner_margin(egui::Margin::symmetric(7, 5));
                             let resp = frame
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new(if starred { "★" } else { "☆" })
+                                                        .color(if starred { AMBER } else { TEXT_MUTED }),
+                                                )
+                                                .frame(false),
+                                            )
+                                            .on_hover_text(if starred {
+                                                "Remove from Watchlist"
+                                            } else {
+                                                "Star to add to top Watchlist tiles"
+                                            })
+                                            .clicked()
+                                        {
+                                            let t = m.ticker.clone();
+                                            let _ = self.engine.cfg_store.update(|c| c.toggle_star(&t));
+                                            self.engine.reload_clients();
+                                        }
                                         ui.label(RichText::new(&m.ticker).strong().monospace().color(TEXT_PRI));
                                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                             ui.label(

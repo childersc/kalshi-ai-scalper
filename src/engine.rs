@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-pub const APP_VERSION: &str = "3.6.0";
+pub const APP_VERSION: &str = "3.7.0";
 
 #[derive(Debug, Clone)]
 pub struct LogEntry {
@@ -131,6 +131,8 @@ struct EngineInner {
     active_book: Option<Orderbook>,
     recent_trades: Vec<PerpTrade>,
     tracker: MicrostructureTracker,
+    bg_trackers: HashMap<String, MicrostructureTracker>,
+    bg_scan_idx: usize,
     last_snap: MicrostructureSnapshot,
     last_quant: QuantSignal,
 
@@ -195,6 +197,8 @@ impl Engine {
             active_book: None,
             recent_trades: Vec::new(),
             tracker: MicrostructureTracker::new(600),
+            bg_trackers: HashMap::new(),
+            bg_scan_idx: 0,
             last_snap: MicrostructureSnapshot::default(),
             last_quant: QuantSignal::default(),
             ollama_client: oc,
@@ -430,12 +434,21 @@ impl Engine {
             }
         });
 
-        // 2. Dedicated 200ms Position Guardian (NEVER blocked by UI, chart switching, or Ollama!)
+        // 3. Dedicated 200ms Position Guardian (NEVER blocked by UI, chart switching, or Ollama!)
         let e2 = self.clone();
         rt.spawn(async move {
             while !e2.shutdown.load(Ordering::Relaxed) {
                 e2.run_position_guardian_tick().await;
                 tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        });
+
+        // 4. Multi-Instrument Concurrent Watchlist Scanner (scans all other enabled instruments!)
+        let e4 = self.clone();
+        rt.spawn(async move {
+            while !e4.shutdown.load(Ordering::Relaxed) {
+                e4.run_multi_instrument_scan_tick().await;
+                tokio::time::sleep(Duration::from_millis(600)).await;
             }
         });
 
@@ -2389,6 +2402,91 @@ impl Engine {
                     let _ = self.sync_margin_account().await;
                 }
             }
+        }
+    }
+
+    async fn run_multi_instrument_scan_tick(&self) {
+        let running = self.inner.read().unwrap().running;
+        if !running {
+            return;
+        }
+        let cfg = self.cfg_store.get();
+        let others: Vec<String> = cfg
+            .enabled_instruments
+            .iter()
+            .filter(|t| !t.eq_ignore_ascii_case(&cfg.active_ticker))
+            .cloned()
+            .collect();
+        if others.is_empty() {
+            return;
+        }
+
+        let (ticker, kc, mkt_opt) = {
+            let mut g = self.inner.write().unwrap();
+            let idx = g.bg_scan_idx % others.len();
+            g.bg_scan_idx = g.bg_scan_idx.wrapping_add(1);
+            let tkr = others[idx].clone();
+            let mkt = g
+                .all_markets
+                .iter()
+                .find(|m| m.ticker.eq_ignore_ascii_case(&tkr))
+                .cloned();
+            (tkr, g.kalshi_client.clone(), mkt)
+        };
+        let Some(mkt) = mkt_opt else {
+            return;
+        };
+
+        let ob = match kc.get_perp_orderbook(&ticker, 5).await {
+            Ok(b) if b.best_bid > 0.0 && b.best_ask > 0.0 => b,
+            _ => return,
+        };
+        let trades = kc.get_perp_trades(&ticker, 15).await.unwrap_or_default();
+
+        let (maker_bps, taker_bps) = self.fee_rates_bps(&cfg, &ticker);
+        // Poll any resting Maker entry or Maker TP orders on this background ticker
+        self.reconcile_pending_orders(&cfg, &ob, maker_bps).await;
+        let snap = {
+            let mut g = self.inner.write().unwrap();
+            let tr = g
+                .bg_trackers
+                .entry(ticker.to_uppercase())
+                .or_insert_with(|| MicrostructureTracker::new(300));
+            tr.update(&mkt, &ob, &trades, maker_bps, taker_bps)
+        };
+
+        // Skip entry if we already have an open position or pending order on this ticker
+        if self.ledger.get_position(cfg.mode.as_str(), &ticker).is_some()
+            || self.has_pending_order_for(&ticker)
+        {
+            return;
+        }
+
+        let qsig = strategy::evaluate_entry(&cfg, &mkt, &snap, maker_bps, taker_bps);
+        if qsig.setup_triggered && (qsig.action == "LONG" || qsig.action == "SHORT") {
+            let style = if cfg.prefer_maker_orders {
+                qsig.entry_style.as_str()
+            } else {
+                "TAKER"
+            };
+            if let Err(e) = self
+                .execute_entry(
+                    &cfg,
+                    &mkt,
+                    &ob,
+                    &qsig.action,
+                    style,
+                    qsig.target_price,
+                    0.0,
+                    qsig.score.abs(),
+                    &qsig.reason,
+                    &format!("Multi-Scanner ({})", qsig.reason),
+                )
+                .await
+            {
+                self.add_log("WARN", format!("[{}] Multi-Scanner skipped: {}", ticker, e));
+            }
+            self.publish_snapshot();
         }
     }
 

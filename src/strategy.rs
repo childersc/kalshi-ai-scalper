@@ -413,15 +413,18 @@ pub fn calculate_position_size(
     mkt: &PerpMarket,
     price: f64,
     available_cash_usd: f64,
-    _current_locked_margin_usd: f64,
+    current_locked_margin_usd: f64,
 ) -> (f64, f64, f64) {
     if price <= 0.0 || available_cash_usd <= 0.25 {
         return (0.0, 0.0, 1.0);
     }
     let lev = effective_leverage(cfg, Some(mkt));
-    // Always size dynamically from LIVE available equity (1%..=100%, with 2% fee cushion)
+    // Always size dynamically from LIVE equity divided evenly across all enabled instruments (1%..=100%, with 2% fee cushion)
+    let slots = cfg.enabled_instruments.len().max(1) as f64;
+    let total_live_equity = available_cash_usd + current_locked_margin_usd.max(0.0);
     let pct = cfg.equity_pct_per_trade.clamp(1.0, 100.0) / 100.0;
-    let margin_budget = available_cash_usd * pct * 0.98;
+    let per_instrument_budget = (total_live_equity / slots) * pct * 0.98;
+    let margin_budget = per_instrument_budget.min(available_cash_usd * 0.98);
     if margin_budget <= 0.20 {
         return (0.0, 0.0, lev);
     }

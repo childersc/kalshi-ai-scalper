@@ -139,6 +139,10 @@ pub struct Config {
 
     // Persist running state across app updates / restarts
     pub auto_resume_bot: bool,
+
+    // Multi-instrument Watchlist & Concurrent Scanner
+    pub watchlist: Vec<String>,
+    pub enabled_instruments: Vec<String>,
 }
 
 impl Default for Config {
@@ -191,6 +195,9 @@ impl Default for Config {
             voice_volume: 0.90,
 
             auto_resume_bot: false,
+
+            watchlist: vec!["KXBTCPERP".to_string(), "KXETHPERP".to_string()],
+            enabled_instruments: vec!["KXBTCPERP".to_string()],
         }
     }
 }
@@ -268,9 +275,69 @@ impl Config {
             self.maker_order_ttl_sec = 12;
         }
         if self.voice_name.trim().is_empty() {
-            self.voice_name = "en-US-ChristopherNeural".to_string();
+            self.voice_name = "af_heart".to_string();
         }
         self.voice_volume = self.voice_volume.clamp(0.1, 1.5);
+
+        // Normalize watchlist & enabled_instruments
+        let mut wl: Vec<String> = Vec::new();
+        for t in &self.watchlist {
+            let u = t.trim().to_uppercase();
+            if !u.is_empty() && !wl.contains(&u) {
+                wl.push(u);
+            }
+        }
+        if wl.is_empty() {
+            wl.push(self.active_ticker.clone());
+        }
+        self.watchlist = wl;
+
+        let mut en: Vec<String> = Vec::new();
+        for t in &self.enabled_instruments {
+            let u = t.trim().to_uppercase();
+            if !u.is_empty() && self.watchlist.contains(&u) && !en.contains(&u) {
+                en.push(u);
+            }
+        }
+        self.enabled_instruments = en;
+    }
+
+    pub fn is_starred(&self, ticker: &str) -> bool {
+        let u = ticker.trim().to_uppercase();
+        self.watchlist.iter().any(|t| t == &u)
+    }
+
+    pub fn is_instrument_enabled(&self, ticker: &str) -> bool {
+        let u = ticker.trim().to_uppercase();
+        self.enabled_instruments.iter().any(|t| t == &u)
+    }
+
+    pub fn toggle_star(&mut self, ticker: &str) {
+        let u = ticker.trim().to_uppercase();
+        if u.is_empty() {
+            return;
+        }
+        if let Some(pos) = self.watchlist.iter().position(|t| t == &u) {
+            self.watchlist.remove(pos);
+            self.enabled_instruments.retain(|t| t != &u);
+        } else {
+            self.watchlist.push(u);
+        }
+    }
+
+    pub fn toggle_instrument_enabled(&mut self, ticker: &str) {
+        let u = ticker.trim().to_uppercase();
+        if u.is_empty() {
+            return;
+        }
+        if !self.watchlist.contains(&u) {
+            self.watchlist.push(u.clone());
+        }
+        if let Some(pos) = self.enabled_instruments.iter().position(|t| t == &u) {
+            self.enabled_instruments.remove(pos);
+        } else {
+            self.enabled_instruments.push(u);
+        }
     }
 
     pub fn effective_base_url(&self) -> &str {
