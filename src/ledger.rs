@@ -97,6 +97,8 @@ pub struct PerformanceStats {
     pub win_rate_pct: f64,
     pub avg_win_usd: f64,
     pub avg_loss_usd: f64,
+    pub avg_win_pct: f64,
+    pub avg_loss_pct: f64,
     pub profit_factor: f64,
     pub expectancy_usd: f64,
     pub max_drawdown_usd: f64,
@@ -516,6 +518,8 @@ impl Ledger {
         let mut breakevens = 0usize;
         let mut gross_wins = 0.0;
         let mut gross_losses = 0.0;
+        let mut sum_win_pct = 0.0;
+        let mut sum_loss_pct = 0.0;
         let mut realized_net = 0.0;
         let mut total_fees = 0.0;
         let mut daily_net = 0.0;
@@ -526,14 +530,22 @@ impl Ledger {
             if t.closed_at.date_naive() == today {
                 daily_net += t.net_pnl_usd;
             }
+            let notional = (t.entry_price * t.qty).abs();
+            let ret_pct = if notional > 1e-6 {
+                (t.net_pnl_usd / notional) * 100.0
+            } else {
+                t.move_bps / 100.0
+            };
             match t.result.as_str() {
                 "WIN" => {
                     wins += 1;
                     gross_wins += t.net_pnl_usd;
+                    sum_win_pct += ret_pct;
                 }
                 "LOSS" => {
                     losses += 1;
                     gross_losses += -t.net_pnl_usd;
+                    sum_loss_pct += ret_pct.abs();
                 }
                 _ => breakevens += 1,
             }
@@ -619,6 +631,8 @@ impl Ledger {
         };
         let avg_win = if wins > 0 { gross_wins / wins as f64 } else { 0.0 };
         let avg_loss = if losses > 0 { gross_losses / losses as f64 } else { 0.0 };
+        let avg_win_pct = if wins > 0 { sum_win_pct / wins as f64 } else { 0.0 };
+        let avg_loss_pct = if losses > 0 { sum_loss_pct / losses as f64 } else { 0.0 };
         let pf = if gross_losses > 1e-9 {
             gross_wins / gross_losses
         } else if gross_wins > 0.0 {
@@ -655,6 +669,8 @@ impl Ledger {
             win_rate_pct,
             avg_win_usd: avg_win,
             avg_loss_usd: avg_loss,
+            avg_win_pct,
+            avg_loss_pct,
             profit_factor: pf,
             expectancy_usd: expectancy,
             max_drawdown_usd: round6(max_dd),

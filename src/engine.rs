@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-pub const APP_VERSION: &str = "3.4.4";
+pub const APP_VERSION: &str = "3.4.5";
 
 #[derive(Debug, Clone)]
 pub struct LogEntry {
@@ -413,6 +413,13 @@ impl Engine {
             if cfg.mode != TradingMode::Paper {
                 let _ = e1.sync_margin_account().await;
             }
+            if cfg.auto_resume_bot {
+                if let Err(e) = e1.start_bot() {
+                    e1.add_log("WARN", format!("Auto-resume skipped: {}", e));
+                } else {
+                    e1.add_log("INFO", "Auto-resumed bot from previous running state.");
+                }
+            }
         });
 
         // 2. Dedicated 200ms Position Guardian (NEVER blocked by UI, chart switching, or Ollama!)
@@ -662,6 +669,7 @@ impl Engine {
             g.bot_status = format!("TRADING ({} | {})", cfg.mode.as_str(), cfg.strategy_mode.label());
             g.pipeline_note = format!("Scanning {} ({}ms loop)...", cfg.active_ticker, cfg.poll_interval_ms);
         }
+        let _ = self.cfg_store.update(|c| c.auto_resume_bot = true);
         self.add_log(
             "INFO",
             format!(
@@ -678,6 +686,9 @@ impl Engine {
     }
 
     pub fn stop_bot(&self, reason: &str) {
+        if !reason.contains("Installing GitHub update") {
+            let _ = self.cfg_store.update(|c| c.auto_resume_bot = false);
+        }
         {
             let mut g = self.inner.write().unwrap();
             g.running = false;

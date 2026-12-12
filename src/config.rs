@@ -134,6 +134,9 @@ pub struct Config {
     pub voice_enabled: bool,
     pub voice_name: String,
     pub voice_volume: f32,
+
+    // Persist running state across app updates / restarts
+    pub auto_resume_bot: bool,
 }
 
 impl Default for Config {
@@ -182,6 +185,8 @@ impl Default for Config {
             voice_enabled: true,
             voice_name: "en-US-ChristopherNeural".to_string(),
             voice_volume: 0.85,
+
+            auto_resume_bot: false,
         }
     }
 }

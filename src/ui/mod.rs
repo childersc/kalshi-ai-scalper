@@ -409,10 +409,13 @@ impl ScalperApp {
                     );
                     kpi_card(
                         &mut cols[4],
-                        "PROFIT FACTOR / EXP",
+                        "PROFIT FACTOR / AVG W:L",
                         &format!("{:.2}", st.profit_factor),
                         CYAN,
-                        &format!("Avg W: ${:.4} | L: ${:.4}", st.avg_win_usd, st.avg_loss_usd),
+                        &format!(
+                            "W: ${:.3} (+{:.2}%) | L: ${:.3} (-{:.2}%)",
+                            st.avg_win_usd, st.avg_win_pct, st.avg_loss_usd, st.avg_loss_pct
+                        ),
                     );
                     kpi_card(
                         &mut cols[5],
