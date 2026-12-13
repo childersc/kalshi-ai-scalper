@@ -266,8 +266,8 @@ impl MicrostructureTracker {
         }
         .to_string();
 
-        // Rolling range detection over last 120 ticks (~40-60s of price action)
-        let r_start = self.ticks.len().saturating_sub(120);
+        // Rolling range detection over up to 360 ticks (~2-4 min of price action)
+        let r_start = self.ticks.len().saturating_sub(360);
         let mut range_high = 0.0_f64;
         let mut range_low = f64::INFINITY;
         for tk in self.ticks.iter().skip(r_start) {
@@ -295,9 +295,9 @@ impl MicrostructureTracker {
         } else {
             50.0
         };
-        let is_ranging = self.tick_count >= 25
-            && macro_trend_bps.abs() < 4.5
-            && range_width_bps >= 8.0;
+        let is_ranging = self.tick_count >= 20
+            && macro_trend_bps.abs() < 5.0
+            && range_width_bps >= 3.0;
 
         MicrostructureSnapshot {
             ticker: mkt.ticker.clone(),

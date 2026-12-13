@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-pub const APP_VERSION: &str = "4.2.0";
+pub const APP_VERSION: &str = "4.2.1";
 
 #[derive(Debug, Clone)]
 pub struct LogEntry {
@@ -282,19 +282,30 @@ impl Engine {
             .unwrap_or_default()
     }
 
-    fn speak_trade_open(&self, side: &str, ticker: &str, is_maker: bool) {
+    fn speak_trade_open(&self, side: &str, ticker: &str, is_maker: bool, reason: &str) {
+        let inst = voice::spoken_ticker(ticker);
+        let r_up = reason.to_uppercase();
+        if r_up.contains("RANGE BOTTOM") {
+            self.speak_alert(format!(
+                "Entering long off the bottom of the range on {}.",
+                inst
+            ));
+            return;
+        }
+        if r_up.contains("RANGE TOP") {
+            self.speak_alert(format!(
+                "Entering short off the top of the range on {}.",
+                inst
+            ));
+            return;
+        }
         let dir = if side.eq_ignore_ascii_case("LONG") {
             "Long"
         } else {
             "Short"
         };
         let style = if is_maker { "maker" } else { "market" };
-        self.speak_alert(format!(
-            "{} {} {} filled.",
-            dir,
-            voice::spoken_ticker(ticker),
-            style
-        ));
+        self.speak_alert(format!("{} {} {} filled.", dir, inst, style));
     }
 
     fn speak_trade_close(&self, ticker: &str, reason: &str, net_pnl: f64) {
@@ -1659,6 +1670,40 @@ impl Engine {
         ai_reason: &str,
         trigger_reason: &str,
     ) -> Result<()> {
+        // Hard Range Guard for all automated entries (blocks mid-range & wrong-edge entries across Quant, Hybrid, and AI modes)
+        if qty_override == 0.0 {
+            let snap_opt = {
+                let g = self.inner.read().unwrap();
+                if g.last_snap.ticker.eq_ignore_ascii_case(&mkt.ticker) {
+                    Some(g.last_snap.clone())
+                } else {
+                    None
+                }
+            };
+            if let Some(s) = snap_opt {
+                if s.is_ranging {
+                    if s.range_pos_pct > 22.0 && s.range_pos_pct < 78.0 {
+                        return Err(anyhow!(
+                            "Range Guard: {} is ranging ({:.1}bps wide) — blocked mid-range {} at {:.0}%",
+                            mkt.ticker, s.range_width_bps, side, s.range_pos_pct
+                        ));
+                    }
+                    if side == "LONG" && s.range_pos_pct >= 78.0 {
+                        return Err(anyhow!(
+                            "Range Guard: blocked LONG at Range Top ({:.0}%) on {}",
+                            s.range_pos_pct, mkt.ticker
+                        ));
+                    }
+                    if side == "SHORT" && s.range_pos_pct <= 22.0 {
+                        return Err(anyhow!(
+                            "Range Guard: blocked SHORT at Range Bottom ({:.0}%) on {}",
+                            s.range_pos_pct, mkt.ticker
+                        ));
+                    }
+                }
+            }
+        }
+
         let book_side = if side == "LONG" { "bid" } else { "ask" };
         let tick_size = if mkt.tick_size.is_empty() { "0.0001" } else { &mkt.tick_size };
         let price = kalshi::snap_tick(target_price, tick_size);
@@ -1740,7 +1785,7 @@ impl Engine {
                         side, qty, mkt.ticker, price, margin_req, eff_lev, fee
                     ),
                 );
-                self.speak_trade_open(side, &mkt.ticker, false);
+                self.speak_trade_open(side, &mkt.ticker, false, &format!("{} {}", ai_reason, trigger_reason));
                 self.place_maker_tp_order(cfg, Some(mkt), &opened).await;
             }
             self.inner.write().unwrap().last_entry_at = Some(Instant::now());
@@ -1827,7 +1872,7 @@ impl Engine {
                 ),
             );
             // Immediately post resting Maker Take-Profit (2 bps fee instead of 12 bps!)
-            self.speak_trade_open(side, &mkt.ticker, is_maker);
+            self.speak_trade_open(side, &mkt.ticker, is_maker, &format!("{} {}", ai_reason, trigger_reason));
             self.place_maker_tp_order(cfg, Some(mkt), &opened).await;
         }
         if rem_qty > 0.0 && is_maker {
@@ -2420,7 +2465,7 @@ impl Engine {
                     }) {
                         self.inner.write().unwrap().pending_orders.remove(&po.order_id);
                         self.add_log("TRADE", format!("[PAPER] MAKER FILLED (2 bps) {} {:.2} {} @ ${:.4}", po.side, po.qty, po.ticker, po.price));
-                        self.speak_trade_open(&po.side, &po.ticker, true);
+                        self.speak_trade_open(&po.side, &po.ticker, true, &format!("{} {}", po.ai_reason, po.trigger_reason));
                         self.place_maker_tp_order(cfg, active_mkt.as_ref(), &opened).await;
                     }
                 } else if now > po.expires_at {
@@ -2491,7 +2536,7 @@ impl Engine {
                                 fee
                             ),
                         );
-                        self.speak_trade_open(&po.side, &po.ticker, true);
+                        self.speak_trade_open(&po.side, &po.ticker, true, &format!("{} {}", po.ai_reason, po.trigger_reason));
                         self.place_maker_tp_order(cfg, active_mkt.as_ref(), &opened).await;
                     }
                 } else if expired {
