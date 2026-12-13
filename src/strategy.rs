@@ -40,6 +40,11 @@ pub struct MicrostructureSnapshot {
     pub tick_count: usize,
     pub consec_bull_ticks: usize,
     pub consec_bear_ticks: usize,
+    pub range_high: f64,
+    pub range_low: f64,
+    pub range_width_bps: f64,
+    pub range_pos_pct: f64,
+    pub is_ranging: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -261,6 +266,39 @@ impl MicrostructureTracker {
         }
         .to_string();
 
+        // Rolling range detection over last 120 ticks (~40-60s of price action)
+        let r_start = self.ticks.len().saturating_sub(120);
+        let mut range_high = 0.0_f64;
+        let mut range_low = f64::INFINITY;
+        for tk in self.ticks.iter().skip(r_start) {
+            if tk.mid > 0.0 {
+                if tk.mid > range_high {
+                    range_high = tk.mid;
+                }
+                if tk.mid < range_low {
+                    range_low = tk.mid;
+                }
+            }
+        }
+        if !range_low.is_finite() || range_high <= 0.0 {
+            range_high = mid;
+            range_low = mid;
+        }
+        let range_span = (range_high - range_low).max(0.0);
+        let range_width_bps = if mid > 0.0 {
+            (range_span / mid) * 10_000.0
+        } else {
+            0.0
+        };
+        let range_pos_pct = if range_span > 1e-12 {
+            ((mid - range_low) / range_span * 100.0).clamp(0.0, 100.0)
+        } else {
+            50.0
+        };
+        let is_ranging = self.tick_count >= 25
+            && macro_trend_bps.abs() < 4.5
+            && range_width_bps >= 8.0;
+
         MicrostructureSnapshot {
             ticker: mkt.ticker.clone(),
             timestamp: now,
@@ -287,6 +325,11 @@ impl MicrostructureTracker {
             tick_count: self.tick_count,
             consec_bull_ticks: self.consec_bull,
             consec_bear_ticks: self.consec_bear,
+            range_high,
+            range_low,
+            range_width_bps,
+            range_pos_pct,
+            is_ranging,
         }
     }
 }
@@ -544,6 +587,94 @@ pub fn evaluate_entry(
             ),
             ..Default::default()
         };
+    }
+
+    // --- RANGE DETECTION: ONLY TRADE TOP (>=78%) OR BOTTOM (<=22%) OF THE RANGE ---
+    if snap.is_ranging {
+        if snap.range_pos_pct > 22.0 && snap.range_pos_pct < 78.0 {
+            return QuantSignal {
+                action: "HOLD".into(),
+                score,
+                entry_style: style.into(),
+                reason: format!(
+                    "RANGING ({:.1}bps wide): blocking mid-range entry at {:.0}% — waiting for Bottom (<22%) or Top (>78%)",
+                    snap.range_width_bps, snap.range_pos_pct
+                ),
+                ..Default::default()
+            };
+        }
+        if snap.range_pos_pct <= 22.0 {
+            let support_ok = snap.rsi14 <= 48.0 || snap.z_score <= -0.5 || snap.obi > -0.15;
+            if !support_ok {
+                return QuantSignal {
+                    action: "HOLD".into(),
+                    score,
+                    entry_style: style.into(),
+                    reason: format!(
+                        "At Range Bottom ({:.0}%), waiting for support bounce (RSI {:.0}, OBI {:+.2})",
+                        snap.range_pos_pct, snap.rsi14, snap.obi
+                    ),
+                    ..Default::default()
+                };
+            }
+            if let Err(reason) = is_direction_allowed(cfg.direction_bias, snap, "LONG") {
+                return QuantSignal {
+                    action: "HOLD".into(),
+                    score,
+                    entry_style: style.into(),
+                    reason,
+                    ..Default::default()
+                };
+            }
+            let px = if style == "MAKER" { snap.best_bid } else { snap.best_ask };
+            return QuantSignal {
+                action: "LONG".into(),
+                score: score.abs().max(0.55),
+                entry_style: style.into(),
+                target_price: px,
+                setup_triggered: true,
+                reason: format!(
+                    "LONG [RANGE BOTTOM {:.0}%] (Width {:.1}bps | Low ${:.4} | RSI {:.0})",
+                    snap.range_pos_pct, snap.range_width_bps, snap.range_low, snap.rsi14
+                ),
+            };
+        }
+        if snap.range_pos_pct >= 78.0 {
+            let resist_ok = snap.rsi14 >= 52.0 || snap.z_score >= 0.5 || snap.obi < 0.15;
+            if !resist_ok {
+                return QuantSignal {
+                    action: "HOLD".into(),
+                    score,
+                    entry_style: style.into(),
+                    reason: format!(
+                        "At Range Top ({:.0}%), waiting for resistance rejection (RSI {:.0}, OBI {:+.2})",
+                        snap.range_pos_pct, snap.rsi14, snap.obi
+                    ),
+                    ..Default::default()
+                };
+            }
+            if let Err(reason) = is_direction_allowed(cfg.direction_bias, snap, "SHORT") {
+                return QuantSignal {
+                    action: "HOLD".into(),
+                    score,
+                    entry_style: style.into(),
+                    reason,
+                    ..Default::default()
+                };
+            }
+            let px = if style == "MAKER" { snap.best_ask } else { snap.best_bid };
+            return QuantSignal {
+                action: "SHORT".into(),
+                score: -score.abs().max(0.55),
+                entry_style: style.into(),
+                target_price: px,
+                setup_triggered: true,
+                reason: format!(
+                    "SHORT [RANGE TOP {:.0}%] (Width {:.1}bps | High ${:.4} | RSI {:.0})",
+                    snap.range_pos_pct, snap.range_width_bps, snap.range_high, snap.rsi14
+                ),
+            };
+        }
     }
 
     let thresh = cfg.signal_threshold.clamp(0.05, 0.80);

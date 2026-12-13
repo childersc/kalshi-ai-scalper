@@ -91,6 +91,10 @@ struct ChartPayload {
     pending: Option<PendingDto>,
     closed_trades: Vec<ClosedTradeDto>,
     setup: Option<SetupDto>,
+    is_ranging: bool,
+    range_high: f64,
+    range_low: f64,
+    range_pos_pct: f64,
 }
 
 fn short_sym(ticker: &str) -> String {
@@ -303,6 +307,10 @@ async fn build_payload(
         pending,
         closed_trades,
         setup,
+        is_ranging: snap.last_snap.is_ranging,
+        range_high: snap.last_snap.range_high,
+        range_low: snap.last_snap.range_low,
+        range_pos_pct: snap.last_snap.range_pos_pct,
     }
 }
 
@@ -510,6 +518,10 @@ async function refresh() {
     }
     if (data.pending && data.pending.price > 0) {
       priceLines.push(candleSeries.createPriceLine({ price: data.pending.price, color: '#38bdf8', lineWidth: 1.5, lineStyle: 3, title: `LIMIT ${data.pending.side}` }));
+    }
+    if (data.is_ranging && data.range_high > 0 && data.range_low > 0) {
+      priceLines.push(candleSeries.createPriceLine({ price: data.range_high, color: '#a855f7', lineWidth: 1.5, lineStyle: 2, title: 'RANGE TOP' }));
+      priceLines.push(candleSeries.createPriceLine({ price: data.range_low, color: '#a855f7', lineWidth: 1.5, lineStyle: 2, title: 'RANGE BOT' }));
     }
 
     const markers = [];
