@@ -2651,7 +2651,7 @@ dependencies = [
 
 [[package]]
 name = "kalshi-ai-scalper"
-version = "4.3.5"
+version = "4.3.6"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

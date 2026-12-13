@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-pub const APP_VERSION: &str = "4.3.5";
+pub const APP_VERSION: &str = "4.3.6";
 
 #[derive(Debug, Clone)]
 pub struct LogEntry {
@@ -1701,24 +1701,28 @@ impl Engine {
                 let span = (rh - rl).max(0.0);
                 let width_bps = if target_price > 0.0 { (span / target_price) * 10_000.0 } else { 0.0 };
                 if span > 1e-12 && width_bps >= 3.0 {
-                    let pos_pct = ((target_price - rl) / span * 100.0).clamp(0.0, 100.0);
-                    if pos_pct > 22.0 && pos_pct < 78.0 {
-                        return Err(anyhow!(
-                            "45m Range Guard: {} is mid-range at {:.0}% (${:.4}-${:.4}) — blocked {}",
-                            mkt.ticker, pos_pct, rl, rh, side
-                        ));
-                    }
-                    if side == "LONG" && pos_pct >= 78.0 {
-                        return Err(anyhow!(
-                            "45m Range Guard: blocked LONG at 45m Range Top ({:.0}%) on {}",
-                            pos_pct, mkt.ticker
-                        ));
-                    }
-                    if side == "SHORT" && pos_pct <= 22.0 {
-                        return Err(anyhow!(
-                            "45m Range Guard: blocked SHORT at 45m Range Bottom ({:.0}%) on {}",
-                            pos_pct, mkt.ticker
-                        ));
+                    let raw_pos_pct = (target_price - rl) / span * 100.0;
+                    // Only enforce range guard while price is STILL inside the range (not broken out!)
+                    if (-5.0..=105.0).contains(&raw_pos_pct) {
+                        let pos_pct = raw_pos_pct.clamp(0.0, 100.0);
+                        if pos_pct > 22.0 && pos_pct < 78.0 {
+                            return Err(anyhow!(
+                                "45m Range Guard: {} is mid-range at {:.0}% (${:.4}-${:.4}) — blocked {}",
+                                mkt.ticker, pos_pct, rl, rh, side
+                            ));
+                        }
+                        if side == "LONG" && pos_pct >= 78.0 {
+                            return Err(anyhow!(
+                                "45m Range Guard: blocked LONG at 45m Range Top ({:.0}%) on {}",
+                                pos_pct, mkt.ticker
+                            ));
+                        }
+                        if side == "SHORT" && pos_pct <= 22.0 {
+                            return Err(anyhow!(
+                                "45m Range Guard: blocked SHORT at 45m Range Bottom ({:.0}%) on {}",
+                                pos_pct, mkt.ticker
+                            ));
+                        }
                     }
                 }
             } else if let Some(s) = snap_opt {

@@ -308,12 +308,15 @@ impl MicrostructureTracker {
         } else {
             0.0
         };
-        let range_pos_pct = if range_span > 1e-12 {
-            ((mid - range_low) / range_span * 100.0).clamp(0.0, 100.0)
+        let raw_pos_pct = if range_span > 1e-12 {
+            (mid - range_low) / range_span * 100.0
         } else {
             50.0
         };
+        let range_broken = raw_pos_pct < -5.0 || raw_pos_pct > 105.0;
+        let range_pos_pct = raw_pos_pct.clamp(0.0, 100.0);
         let is_ranging = self.tick_count >= 20
+            && !range_broken
             && macro_trend_bps.abs() < 5.0
             && range_width_bps >= 3.0;
 
