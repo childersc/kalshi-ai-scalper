@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-pub const APP_VERSION: &str = "4.2.1";
+pub const APP_VERSION: &str = "4.3.0";
 
 #[derive(Debug, Clone)]
 pub struct LogEntry {
@@ -244,6 +244,12 @@ impl Engine {
         );
         eng.publish_snapshot();
         eng
+    }
+
+    pub fn update_htf_range(&self, ticker: &str, high: f64, low: f64) {
+        if high > low && low > 0.0 {
+            self.inner.write().unwrap().tracker.set_htf_range(ticker, high, low);
+        }
     }
 
     pub fn speak_alert(&self, text: impl Into<String>) {

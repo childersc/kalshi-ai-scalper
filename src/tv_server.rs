@@ -229,6 +229,24 @@ async fn build_payload(
         }
     }
 
+    // Compute Higher-Timeframe (45-minute) range from scaled 1m candles and feed into the bot's strategy!
+    if hist_candles.len() >= 15 {
+        let start = hist_candles.len().saturating_sub(45);
+        let mut htf_high = 0.0_f64;
+        let mut htf_low = f64::INFINITY;
+        for c in &hist_candles[start..] {
+            if c.high > htf_high {
+                htf_high = c.high;
+            }
+            if c.low > 0.0 && c.low < htf_low {
+                htf_low = c.low;
+            }
+        }
+        if htf_high > htf_low && htf_low.is_finite() {
+            engine.update_htf_range(&ticker, htf_high, htf_low);
+        }
+    }
+
     let active_pos = snap
         .open_positions
         .iter()
@@ -400,6 +418,15 @@ const TV_HTML: &str = r##"<!DOCTYPE html>
   #chart-wrap { position: relative; width: 100%; height: calc(100% - 32px); }
   #chart { width: 100%; height: 100%; }
   #overlay { position: absolute; top: 0; left: 0; width: 100%; height: 100%; pointer-events: none; z-index: 10; }
+  #ctx-menu {
+    display: none; position: fixed; z-index: 999; min-width: 165px;
+    background: #1e222d; border: 1px solid #363c4e; border-radius: 6px;
+    box-shadow: 0 6px 20px rgba(0,0,0,0.55); padding: 4px 0; font-size: 12px;
+  }
+  .ctx-item {
+    padding: 7px 12px; cursor: pointer; color: #d1d4dc; display: flex; align-items: center; gap: 8px;
+  }
+  .ctx-item:hover { background: #2962ff; color: #fff; }
 </style>
 </head>
 <body>
@@ -420,16 +447,25 @@ const TV_HTML: &str = r##"<!DOCTYPE html>
   <div id="chart"></div>
   <canvas id="overlay"></canvas>
 </div>
+<div id="ctx-menu">
+  <div class="ctx-item" id="ctx-reset">↺ Reset Chart View</div>
+  <div class="ctx-item" id="ctx-autoscale">⇅ Toggle Auto Scale</div>
+</div>
 
 <script>
-let tfSecs = 60;
+let tfSecs = parseInt(localStorage.getItem('tv_last_tf') || '60', 10);
+if (![5, 15, 30, 60, 300].includes(tfSecs)) tfSecs = 60;
 let autoScale = true;
 let lastTicker = "";
+let lastSeriesLen = 0;
+let lastPriceLineKey = "";
 let priceLines = [];
-let candleTicks = []; // { time, price, color } for blue entry / green TP / red SL candle-overhang lines
+let candleTicks = [];
 
+const chartWrap = document.getElementById('chart-wrap');
 const chartEl = document.getElementById('chart');
 const overlayEl = document.getElementById('overlay');
+const ctxMenu = document.getElementById('ctx-menu');
 const ctx2d = overlayEl.getContext('2d');
 
 const chart = LightweightCharts.createChart(chartEl, {
@@ -450,6 +486,66 @@ const candleSeries = chart.addCandlestickSeries({
 const ema9Series = chart.addLineSeries({ color: '#38bdf8', lineWidth: 1.5, priceLineVisible: false });
 const ema21Series = chart.addLineSeries({ color: '#f59e0b', lineWidth: 1.5, priceLineVisible: false });
 
+function updateAutoScaleBtn() {
+  const asBtn = document.getElementById('btn-autoscale');
+  asBtn.classList.toggle('active', autoScale);
+  asBtn.textContent = autoScale ? 'Auto Scale: ON' : 'Auto Scale: OFF';
+}
+
+function saveViewportSettings() {
+  try {
+    const tsOpts = chart.timeScale().options();
+    const range = chart.timeScale().getVisibleLogicalRange();
+    localStorage.setItem('tv_vp_' + tfSecs, JSON.stringify({
+      autoScale,
+      barSpacing: tsOpts.barSpacing,
+      from: range ? range.from : null,
+      to: range ? range.to : null,
+    }));
+  } catch (e) {}
+}
+
+function restoreViewportSettings() {
+  try {
+    const raw = localStorage.getItem('tv_vp_' + tfSecs);
+    if (!raw) {
+      autoScale = true;
+      updateAutoScaleBtn();
+      chart.priceScale('right').applyOptions({ autoScale: true });
+      chart.timeScale().fitContent();
+      return;
+    }
+    const vp = JSON.parse(raw);
+    autoScale = vp.autoScale !== false;
+    updateAutoScaleBtn();
+    chart.priceScale('right').applyOptions({ autoScale });
+    if (vp.barSpacing && Number.isFinite(vp.barSpacing)) {
+      chart.timeScale().applyOptions({ barSpacing: vp.barSpacing });
+    }
+    if (vp.from !== null && vp.to !== null && Number.isFinite(vp.from) && Number.isFinite(vp.to)) {
+      chart.timeScale().setVisibleLogicalRange({ from: vp.from, to: vp.to });
+    } else {
+      chart.timeScale().fitContent();
+    }
+  } catch (e) {
+    chart.timeScale().fitContent();
+  }
+}
+
+function resetChartView() {
+  autoScale = true;
+  updateAutoScaleBtn();
+  chart.priceScale('right').applyOptions({ autoScale: true });
+  chart.timeScale().fitContent();
+  try { localStorage.removeItem('tv_vp_' + tfSecs); } catch (e) {}
+  setTimeout(drawOverlay, 30);
+}
+
+// Highlight active timeframe button on load
+document.querySelectorAll('.tf-btn').forEach(b => {
+  b.classList.toggle('active', parseInt(b.dataset.tf, 10) === tfSecs);
+});
+
 function drawOverlay() {
   const dpr = window.devicePixelRatio || 1;
   const w = chartEl.clientWidth;
@@ -463,7 +559,7 @@ function drawOverlay() {
 
   if (!candleTicks.length) return;
   const ts = chart.timeScale();
-  const halfLen = 13; // sticks slightly out of each side of the candle
+  const halfLen = 13;
 
   for (const item of candleTicks) {
     const x = ts.timeToCoordinate(item.time);
@@ -486,34 +582,52 @@ function resizeChart() {
   drawOverlay();
 }
 window.addEventListener('resize', resizeChart);
-chart.timeScale().subscribeVisibleLogicalRangeChange(drawOverlay);
+
+let saveTimer = null;
+chart.timeScale().subscribeVisibleLogicalRangeChange(() => {
+  drawOverlay();
+  if (saveTimer) clearTimeout(saveTimer);
+  saveTimer = setTimeout(saveViewportSettings, 350);
+});
 chart.timeScale().subscribeSizeChange(drawOverlay);
 
-document.getElementById('btn-reset').addEventListener('click', () => {
-  autoScale = true;
-  const asBtn = document.getElementById('btn-autoscale');
-  asBtn.classList.add('active');
-  asBtn.textContent = 'Auto Scale: ON';
-  chart.priceScale('right').applyOptions({ autoScale: true });
-  chart.timeScale().fitContent();
+// Right-click context menu on chart
+chartWrap.addEventListener('contextmenu', (e) => {
+  e.preventDefault();
+  ctxMenu.style.display = 'block';
+  const x = Math.min(e.clientX, window.innerWidth - 175);
+  const y = Math.min(e.clientY, window.innerHeight - 75);
+  ctxMenu.style.left = x + 'px';
+  ctxMenu.style.top = y + 'px';
+});
+window.addEventListener('click', () => { ctxMenu.style.display = 'none'; });
+document.getElementById('ctx-reset').addEventListener('click', resetChartView);
+document.getElementById('ctx-autoscale').addEventListener('click', () => {
+  autoScale = !autoScale;
+  updateAutoScaleBtn();
+  chart.priceScale('right').applyOptions({ autoScale });
+  saveViewportSettings();
   setTimeout(drawOverlay, 30);
 });
 
+document.getElementById('btn-reset').addEventListener('click', resetChartView);
 document.getElementById('btn-autoscale').addEventListener('click', () => {
   autoScale = !autoScale;
-  const asBtn = document.getElementById('btn-autoscale');
-  asBtn.classList.toggle('active', autoScale);
-  asBtn.textContent = autoScale ? 'Auto Scale: ON' : 'Auto Scale: OFF';
+  updateAutoScaleBtn();
   chart.priceScale('right').applyOptions({ autoScale });
+  saveViewportSettings();
   setTimeout(drawOverlay, 30);
 });
 
 document.querySelectorAll('.tf-btn').forEach(btn => {
   btn.addEventListener('click', () => {
+    saveViewportSettings();
     document.querySelectorAll('.tf-btn').forEach(b => b.classList.remove('active'));
     btn.classList.add('active');
     tfSecs = parseInt(btn.dataset.tf, 10);
+    try { localStorage.setItem('tv_last_tf', String(tfSecs)); } catch (e) {}
     lastTicker = "";
+    lastSeriesLen = 0;
     refresh();
   });
 });
@@ -571,37 +685,59 @@ async function refresh() {
 
     const candles = buildCandles(data.hist_candles, data.ticks, tfSecs);
     if (candles.length) {
-      candleSeries.setData(candles);
-      ema9Series.setData(calcEma(candles, 9));
-      ema21Series.setData(calcEma(candles, 21));
-      if (data.ticker !== lastTicker) {
-        lastTicker = data.ticker;
-        chart.priceScale('right').applyOptions({ autoScale });
-        chart.timeScale().fitContent();
+      const ema9 = calcEma(candles, 9);
+      const ema21 = calcEma(candles, 21);
+      const switched = data.ticker !== lastTicker;
+      if (switched || candles.length !== lastSeriesLen) {
+        candleSeries.setData(candles);
+        ema9Series.setData(ema9);
+        ema21Series.setData(ema21);
+        lastSeriesLen = candles.length;
+        if (switched) {
+          lastTicker = data.ticker;
+          restoreViewportSettings();
+        }
+      } else {
+        // Zero-flutter incremental update of only the active candle
+        candleSeries.update(candles[candles.length - 1]);
+        ema9Series.update(ema9[ema9.length - 1]);
+        ema21Series.update(ema21[ema21.length - 1]);
       }
     }
 
-    clearPriceLines();
     const posEl = document.getElementById('pos-pill');
     if (data.active_pos) {
       const p = data.active_pos;
       posEl.style.display = 'inline-block';
       posEl.className = 'pos-pill ' + (p.unrealized_pnl_usd >= 0 ? 'pos-win' : 'pos-loss');
       posEl.textContent = `${p.side} ${p.qty} | ${p.unrealized_bps >= 0 ? '+' : ''}${p.unrealized_bps.toFixed(1)}b ($${p.unrealized_pnl_usd >= 0 ? '+' : ''}${p.unrealized_pnl_usd.toFixed(4)})`;
-
-      // Read-only Entry (Blue), Take Profit (Green), Stop Loss (Red) lines
-      priceLines.push(candleSeries.createPriceLine({ price: p.entry_price, color: '#3b82f6', lineWidth: 2, lineStyle: 0, title: `ENTRY ${p.side}` }));
-      if (p.tp_price > 0) priceLines.push(candleSeries.createPriceLine({ price: p.tp_price, color: '#22c55e', lineWidth: 1.5, lineStyle: 2, title: 'TP' }));
-      if (p.sl_price > 0) priceLines.push(candleSeries.createPriceLine({ price: p.sl_price, color: '#ef4444', lineWidth: 1.5, lineStyle: 2, title: 'SL' }));
     } else {
       posEl.style.display = 'none';
     }
-    if (data.pending && data.pending.price > 0) {
-      priceLines.push(candleSeries.createPriceLine({ price: data.pending.price, color: '#38bdf8', lineWidth: 1.5, lineStyle: 3, title: `LIMIT ${data.pending.side}` }));
-    }
-    if (data.is_ranging && data.range_high > 0 && data.range_low > 0) {
-      priceLines.push(candleSeries.createPriceLine({ price: data.range_high, color: '#a855f7', lineWidth: 1.5, lineStyle: 2, title: 'RANGE TOP' }));
-      priceLines.push(candleSeries.createPriceLine({ price: data.range_low, color: '#a855f7', lineWidth: 1.5, lineStyle: 2, title: 'RANGE BOT' }));
+
+    // Only rebuild price lines when their values actually change (prevents Y-axis flutter!)
+    const plKey = JSON.stringify({
+      t: data.ticker,
+      p: data.active_pos ? [data.active_pos.entry_price, data.active_pos.tp_price, data.active_pos.sl_price, data.active_pos.side] : null,
+      po: data.pending ? [data.pending.price, data.pending.side] : null,
+      r: data.is_ranging ? [data.range_high, data.range_low] : null,
+    });
+    if (plKey !== lastPriceLineKey) {
+      lastPriceLineKey = plKey;
+      clearPriceLines();
+      if (data.active_pos) {
+        const p = data.active_pos;
+        priceLines.push(candleSeries.createPriceLine({ price: p.entry_price, color: '#3b82f6', lineWidth: 2, lineStyle: 0, title: `ENTRY ${p.side}` }));
+        if (p.tp_price > 0) priceLines.push(candleSeries.createPriceLine({ price: p.tp_price, color: '#22c55e', lineWidth: 1.5, lineStyle: 2, title: 'TP' }));
+        if (p.sl_price > 0) priceLines.push(candleSeries.createPriceLine({ price: p.sl_price, color: '#ef4444', lineWidth: 1.5, lineStyle: 2, title: 'SL' }));
+      }
+      if (data.pending && data.pending.price > 0) {
+        priceLines.push(candleSeries.createPriceLine({ price: data.pending.price, color: '#38bdf8', lineWidth: 1.5, lineStyle: 3, title: `LIMIT ${data.pending.side}` }));
+      }
+      if (data.is_ranging && data.range_high > 0 && data.range_low > 0) {
+        priceLines.push(candleSeries.createPriceLine({ price: data.range_high, color: '#a855f7', lineWidth: 1.5, lineStyle: 2, title: 'HTF RANGE TOP' }));
+        priceLines.push(candleSeries.createPriceLine({ price: data.range_low, color: '#a855f7', lineWidth: 1.5, lineStyle: 2, title: 'HTF RANGE BOT' }));
+      }
     }
 
     const markers = [];
@@ -613,7 +749,6 @@ async function refresh() {
       const p = data.active_pos;
       const t = Math.max(minT, Math.floor(p.opened_at / tfSecs) * tfSecs);
       const isLong = p.side === 'LONG';
-      // Small blue horizontal line over the active entry candle
       nextTicks.push({ time: t, price: p.entry_price, color: '#3b82f6' });
       markers.push({
         time: t, position: isLong ? 'belowBar' : 'aboveBar',
@@ -630,7 +765,6 @@ async function refresh() {
       const isLong = tr.side === 'LONG';
       const isWin = tr.net_pnl_usd > 0;
       if (et >= minT) {
-        // Small blue horizontal line over the past entry candle
         nextTicks.push({ time: et, price: tr.entry_price, color: '#3b82f6' });
         markers.push({
           time: et, position: isLong ? 'belowBar' : 'aboveBar',
@@ -640,7 +774,6 @@ async function refresh() {
         });
       }
       const exitT = Math.max(minT, ct);
-      // Small green line for TP/Win exit, small red line for SL/Loss exit
       nextTicks.push({ time: exitT, price: tr.exit_price, color: isWin ? '#22c55e' : '#ef4444' });
       markers.push({
         time: exitT, position: isLong ? 'aboveBar' : 'belowBar',

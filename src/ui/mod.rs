@@ -24,6 +24,10 @@ const CYAN: Color32 = Color32::from_rgb(56, 189, 248);
 const AMBER: Color32 = Color32::from_rgb(245, 158, 11);
 const PURPLE: Color32 = Color32::from_rgb(168, 85, 247);
 
+fn default_chart_frac() -> f32 {
+    0.58
+}
+
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
 pub struct WindowState {
     pub x: f32,
@@ -32,6 +36,10 @@ pub struct WindowState {
     pub height: f32,
     pub maximized: bool,
     pub minimized: bool,
+    #[serde(default = "default_chart_frac")]
+    pub chart_height_frac: f32,
+    #[serde(default)]
+    pub right_panel_collapsed: bool,
 }
 
 pub fn load_window_state(data_dir: &std::path::Path) -> Option<WindowState> {
@@ -73,6 +81,8 @@ pub struct ScalperApp {
     chart_tab: ChartTab,
     tv_chart: tv_chart::TvChartState,
     bottom_tab: BottomTab,
+    chart_height_frac: f32,
+    right_panel_collapsed: bool,
 
     // Window state persistence
     last_window_state: Option<WindowState>,
@@ -120,6 +130,14 @@ impl ScalperApp {
         } else {
             0
         };
+        let chart_frac = saved_ws
+            .as_ref()
+            .map(|w| w.chart_height_frac.clamp(0.25, 0.85))
+            .unwrap_or(0.58);
+        let right_collapsed = saved_ws
+            .as_ref()
+            .map(|w| w.right_panel_collapsed)
+            .unwrap_or(false);
         Self {
             engine,
             rt,
@@ -130,6 +148,8 @@ impl ScalperApp {
             chart_tab: ChartTab::LivePrice,
             tv_chart: tv_chart::TvChartState::default(),
             bottom_tab: BottomTab::ClosedTrades,
+            chart_height_frac: chart_frac,
+            right_panel_collapsed: right_collapsed,
             last_window_state: saved_ws,
             last_window_save: std::time::Instant::now(),
             pending_maximize_frames: pending_max,
@@ -264,6 +284,8 @@ impl ScalperApp {
             height: height.round(),
             maximized,
             minimized,
+            chart_height_frac: (self.chart_height_frac * 100.0).round() / 100.0,
+            right_panel_collapsed: self.right_panel_collapsed,
         };
 
         if self.last_window_state.as_ref() != Some(&cur) {
@@ -1225,6 +1247,29 @@ impl ScalperApp {
     }
 
     fn render_right_panel(&mut self, ctx: &egui::Context, snap: &AppSnapshot) {
+        if self.right_panel_collapsed {
+            egui::SidePanel::right("right_panel_collapsed_strip")
+                .exact_width(24.0)
+                .frame(
+                    egui::Frame::new()
+                        .fill(BG_PANEL)
+                        .inner_margin(egui::Margin::symmetric(2, 8))
+                        .stroke(Stroke::new(1.0_f32, BORDER)),
+                )
+                .show(ctx, |ui| {
+                    ui.vertical_centered(|ui| {
+                        if ui
+                            .small_button("◀")
+                            .on_hover_text("Expand Orderbook & AI Brain panel")
+                            .clicked()
+                        {
+                            self.right_panel_collapsed = false;
+                        }
+                    });
+                });
+            return;
+        }
+
         egui::SidePanel::right("right_panel")
             .default_width(305.0)
             .min_width(265.0)
@@ -1237,6 +1282,13 @@ impl ScalperApp {
             .show(ctx, |ui| {
                 // --- ORDERBOOK LADDER ---
                 ui.horizontal(|ui| {
+                    if ui
+                        .small_button("▶")
+                        .on_hover_text("Collapse right panel for more chart width")
+                        .clicked()
+                    {
+                        self.right_panel_collapsed = true;
+                    }
                     ui.label(RichText::new("Perps Orderbook").strong().color(TEXT_PRI));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let sp = snap.active_book.as_ref().map(|b| b.spread_bps).unwrap_or(0.0);
@@ -1729,7 +1781,9 @@ impl ScalperApp {
                 });
 
                 // --- 60 FPS NATIVE GPU TRADINGVIEW CHART ---
-                let chart_h = (ui.available_height() * 0.52).max(220.0);
+                let avail_total_h = ui.available_height().max(320.0);
+                let chart_h = (avail_total_h * self.chart_height_frac)
+                    .clamp(180.0, (avail_total_h - 115.0).max(180.0));
                 let chart_stroke = match active_pos {
                     Some(p) => {
                         let exit_fee_bps = if snap.config.prefer_maker_orders {
@@ -1798,7 +1852,36 @@ impl ScalperApp {
                         }
                     });
 
-                ui.add_space(6.0);
+                // --- DRAGGABLE HORIZONTAL SPLITTER BAR (drag up/down for more chart space) ---
+                let split_w = ui.available_width().max(100.0);
+                let (split_rect, split_resp) = ui.allocate_exact_size(
+                    Vec2::new(split_w, 8.0),
+                    egui::Sense::click_and_drag(),
+                );
+                let split_col = if split_resp.dragged() || split_resp.hovered() {
+                    CYAN
+                } else {
+                    BORDER
+                };
+                if split_resp.hovered() || split_resp.dragged() {
+                    ctx.set_cursor_icon(egui::CursorIcon::ResizeVertical);
+                }
+                if split_resp.dragged() {
+                    let dy = split_resp.drag_delta().y;
+                    self.chart_height_frac =
+                        (self.chart_height_frac + dy / avail_total_h).clamp(0.25, 0.85);
+                }
+                let p = ui.painter();
+                let cy = split_rect.center().y;
+                p.line_segment(
+                    [egui::pos2(split_rect.min.x, cy), egui::pos2(split_rect.max.x, cy)],
+                    Stroke::new(1.0_f32, split_col),
+                );
+                p.rect_filled(
+                    egui::Rect::from_center_size(split_rect.center(), Vec2::new(44.0, 3.0)),
+                    CornerRadius::same(2),
+                    split_col,
+                );
                 // --- QUANT MICROSTRUCTURE STRIP ---
                 egui::Frame::new()
                     .fill(BG_PANEL)

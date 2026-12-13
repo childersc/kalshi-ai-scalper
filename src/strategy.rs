@@ -89,6 +89,8 @@ pub struct MicrostructureTracker {
     tick_count: usize,
     consec_bull: usize,
     consec_bear: usize,
+    htf_range_high: f64,
+    htf_range_low: f64,
 }
 
 impl MicrostructureTracker {
@@ -105,6 +107,15 @@ impl MicrostructureTracker {
             tick_count: 0,
             consec_bull: 0,
             consec_bear: 0,
+            htf_range_high: 0.0,
+            htf_range_low: 0.0,
+        }
+    }
+
+    pub fn set_htf_range(&mut self, ticker: &str, high: f64, low: f64) {
+        if self.ticker.eq_ignore_ascii_case(ticker) && high > low && low > 0.0 {
+            self.htf_range_high = high;
+            self.htf_range_low = low;
         }
     }
 
@@ -119,6 +130,8 @@ impl MicrostructureTracker {
         self.tick_count = 0;
         self.consec_bull = 0;
         self.consec_bear = 0;
+        self.htf_range_high = 0.0;
+        self.htf_range_low = 0.0;
     }
 
     pub fn history(&self) -> Vec<PriceTick> {
@@ -266,24 +279,29 @@ impl MicrostructureTracker {
         }
         .to_string();
 
-        // Rolling range detection over up to 360 ticks (~2-4 min of price action)
-        let r_start = self.ticks.len().saturating_sub(360);
-        let mut range_high = 0.0_f64;
-        let mut range_low = f64::INFINITY;
-        for tk in self.ticks.iter().skip(r_start) {
-            if tk.mid > 0.0 {
-                if tk.mid > range_high {
-                    range_high = tk.mid;
-                }
-                if tk.mid < range_low {
-                    range_low = tk.mid;
+        // Prefer Higher-Timeframe (30-60m) range when available; fall back to 360-tick rolling range
+        let (range_high, range_low) = if self.htf_range_high > self.htf_range_low && self.htf_range_low > 0.0 {
+            (self.htf_range_high, self.htf_range_low)
+        } else {
+            let r_start = self.ticks.len().saturating_sub(360);
+            let mut rh = 0.0_f64;
+            let mut rl = f64::INFINITY;
+            for tk in self.ticks.iter().skip(r_start) {
+                if tk.mid > 0.0 {
+                    if tk.mid > rh {
+                        rh = tk.mid;
+                    }
+                    if tk.mid < rl {
+                        rl = tk.mid;
+                    }
                 }
             }
-        }
-        if !range_low.is_finite() || range_high <= 0.0 {
-            range_high = mid;
-            range_low = mid;
-        }
+            if !rl.is_finite() || rh <= 0.0 {
+                (mid, mid)
+            } else {
+                (rh, rl)
+            }
+        };
         let range_span = (range_high - range_low).max(0.0);
         let range_width_bps = if mid > 0.0 {
             (range_span / mid) * 10_000.0
