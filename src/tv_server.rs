@@ -1,7 +1,11 @@
 use crate::engine::Engine;
 use serde::Serialize;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use tokio::sync::Mutex;
 
 pub const TV_PORT: u16 = 18421;
 
@@ -9,27 +13,29 @@ pub fn open_tv_window() {
     let url = format!("http://127.0.0.1:{}", TV_PORT);
     #[cfg(target_os = "windows")]
     {
-        // Launch in frameless Edge/Chrome app-mode so it looks like a native TradingView window
         let edge = std::process::Command::new("msedge")
-            .args([
-                &format!("--app={}", url),
-                "--window-size=1280,780",
-            ])
+            .args([&format!("--app={}", url), "--window-size=1280,780"])
             .spawn();
         if edge.is_ok() {
             return;
         }
         let chrome = std::process::Command::new("chrome")
-            .args([
-                &format!("--app={}", url),
-                "--window-size=1280,780",
-            ])
+            .args([&format!("--app={}", url), "--window-size=1280,780"])
             .spawn();
         if chrome.is_ok() {
             return;
         }
     }
     let _ = open::that(url);
+}
+
+#[derive(Serialize, Clone)]
+struct HistCandleDto {
+    time: i64,
+    open: f64,
+    high: f64,
+    low: f64,
+    close: f64,
 }
 
 #[derive(Serialize)]
@@ -71,7 +77,6 @@ struct ClosedTradeDto {
 struct SetupDto {
     direction: String,
     confidence: f64,
-    reason: String,
 }
 
 #[derive(Serialize)]
@@ -80,6 +85,7 @@ struct ChartPayload {
     short_symbol: String,
     title: String,
     leverage: f64,
+    hist_candles: Vec<HistCandleDto>,
     ticks: Vec<ChartTickDto>,
     active_pos: Option<ActivePosDto>,
     pending: Option<PendingDto>,
@@ -100,7 +106,76 @@ fn short_sym(ticker: &str) -> String {
     s.trim_matches('-').to_string()
 }
 
-fn build_payload(engine: &Engine) -> ChartPayload {
+type CandleCache = Arc<Mutex<HashMap<String, (Instant, Vec<HistCandleDto>)>>>;
+
+async fn fetch_historical_candles(
+    http: &reqwest::Client,
+    cache: &CandleCache,
+    sym: &str,
+) -> Vec<HistCandleDto> {
+    {
+        let guard = cache.lock().await;
+        if let Some((ts, candles)) = guard.get(sym) {
+            if ts.elapsed() < Duration::from_secs(60) {
+                return candles.clone();
+            }
+        }
+    }
+
+    // Try Binance US / Binance public 1m klines (200 bars) for instant full TradingView chart
+    let pair = format!("{}USDT", sym);
+    let urls = [
+        format!(
+            "https://api.binance.us/api/v3/klines?symbol={}&interval=1m&limit=200",
+            pair
+        ),
+        format!(
+            "https://api.binance.com/api/v3/klines?symbol={}&interval=1m&limit=200",
+            pair
+        ),
+    ];
+
+    let mut result = Vec::new();
+    for url in &urls {
+        if let Ok(resp) = http.get(url).timeout(Duration::from_secs(3)).send().await {
+            if resp.status().is_success() {
+                if let Ok(rows) = resp.json::<Vec<Vec<serde_json::Value>>>().await {
+                    for r in rows {
+                        if r.len() >= 5 {
+                            let t_ms = r[0].as_i64().unwrap_or(0);
+                            let open = r[1].as_str().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+                            let high = r[2].as_str().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+                            let low = r[3].as_str().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+                            let close = r[4].as_str().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+                            if t_ms > 0 && open > 0.0 && close > 0.0 {
+                                result.push(HistCandleDto {
+                                    time: t_ms / 1000,
+                                    open,
+                                    high,
+                                    low,
+                                    close,
+                                });
+                            }
+                        }
+                    }
+                    if !result.is_empty() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut guard = cache.lock().await;
+    guard.insert(sym.to_string(), (Instant::now(), result.clone()));
+    result
+}
+
+async fn build_payload(
+    engine: &Engine,
+    http: &reqwest::Client,
+    cache: &CandleCache,
+) -> ChartPayload {
     let snap = engine.snapshot();
     let ticker = snap.config.active_ticker.clone();
     let short_symbol = short_sym(&ticker);
@@ -109,6 +184,8 @@ fn build_payload(engine: &Engine) -> ChartPayload {
         .as_ref()
         .map(|m| (m.title.clone(), m.leverage_estimate))
         .unwrap_or_else(|| (ticker.clone(), 1.0));
+
+    let hist_candles = fetch_historical_candles(http, cache, &short_symbol).await;
 
     let ticks: Vec<ChartTickDto> = snap
         .price_history
@@ -180,14 +257,12 @@ fn build_payload(engine: &Engine) -> ChartPayload {
         .map(|d| SetupDto {
             direction: d.action.clone(),
             confidence: d.confidence,
-            reason: String::new(),
         })
         .or_else(|| {
             if snap.last_quant.action == "LONG" || snap.last_quant.action == "SHORT" {
                 Some(SetupDto {
                     direction: snap.last_quant.action.clone(),
                     confidence: snap.last_quant.score.abs().clamp(0.0, 1.0),
-                    reason: snap.last_quant.reason.clone(),
                 })
             } else {
                 None
@@ -199,6 +274,7 @@ fn build_payload(engine: &Engine) -> ChartPayload {
         short_symbol,
         title,
         leverage,
+        hist_candles,
         ticks,
         active_pos,
         pending,
@@ -214,11 +290,16 @@ pub async fn start(engine: Engine) {
         Err(_) => return,
     };
 
+    let http = reqwest::Client::new();
+    let cache: CandleCache = Arc::new(Mutex::new(HashMap::new()));
+
     loop {
         let Ok((mut socket, _)) = listener.accept().await else {
             continue;
         };
         let eng = engine.clone();
+        let http_c = http.clone();
+        let cache_c = cache.clone();
         tokio::spawn(async move {
             let mut buf = [0u8; 2048];
             let n = match socket.read(&mut buf).await {
@@ -230,7 +311,7 @@ pub async fn start(engine: Engine) {
             let path = first_line.split_whitespace().nth(1).unwrap_or("/");
 
             let (content_type, body) = if path.starts_with("/api/chart") {
-                let payload = build_payload(&eng);
+                let payload = build_payload(&eng, &http_c, &cache_c).await;
                 let json = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into());
                 ("application/json; charset=utf-8", json)
             } else {
@@ -253,57 +334,50 @@ const TV_HTML: &str = r##"<!DOCTYPE html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>Kalshi Perps AI Scalper — Live TradingView Chart</title>
+<title>TradingView Chart</title>
 <script src="https://unpkg.com/lightweight-charts@4.2.1/dist/lightweight-charts.standalone.production.js"></script>
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; }
   html, body { width: 100%; height: 100%; background: #131722; color: #d1d4dc; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; overflow: hidden; }
   #topbar {
-    height: 44px; display: flex; align-items: center; gap: 12px; padding: 0 14px;
-    background: #1e222d; border-bottom: 1px solid #2a2e39; font-size: 13px;
+    height: 32px; display: flex; align-items: center; gap: 8px; padding: 0 10px;
+    background: #1a1e29; border-bottom: 1px solid #2a2e39; font-size: 12px;
   }
-  .sym { font-weight: 700; font-size: 16px; color: #fff; }
-  .lev { background: #382a4e; color: #d8c6ff; padding: 2px 6px; border-radius: 4px; font-weight: 700; font-size: 11px; }
-  .tf-group { display: flex; gap: 4px; margin-left: 8px; }
+  .tf-group { display: flex; gap: 3px; }
   .tf-btn {
-    background: #2a2e39; color: #b2b5be; border: none; border-radius: 4px;
-    padding: 4px 8px; cursor: pointer; font-size: 12px; font-weight: 600;
+    background: #252a36; color: #9ca3af; border: none; border-radius: 3px;
+    padding: 2px 7px; cursor: pointer; font-size: 11px; font-weight: 600;
   }
   .tf-btn.active { background: #2962ff; color: #fff; }
-  .pos-pill { margin-left: auto; padding: 4px 10px; border-radius: 5px; font-weight: 700; font-family: monospace; font-size: 12px; }
+  .pos-pill { margin-left: auto; padding: 2px 8px; border-radius: 4px; font-weight: 700; font-family: monospace; font-size: 11px; }
   .pos-win { background: rgba(38,166,154,0.2); color: #26a69a; border: 1px solid #26a69a; }
   .pos-loss { background: rgba(239,83,80,0.2); color: #ef5350; border: 1px solid #ef5350; }
-  .live-dot { width: 8px; height: 8px; border-radius: 50%; background: #26a69a; display: inline-block; }
-  #chart { width: 100%; height: calc(100% - 44px); }
+  #chart { width: 100%; height: calc(100% - 32px); }
 </style>
 </head>
 <body>
 <div id="topbar">
-  <span class="live-dot"></span>
-  <span class="sym" id="sym">Loading...</span>
-  <span class="lev" id="lev">1x</span>
-  <span id="title" style="color:#787b86;font-size:12px;"></span>
   <div class="tf-group">
     <button class="tf-btn" data-tf="5">5s</button>
-    <button class="tf-btn active" data-tf="15">15s</button>
+    <button class="tf-btn" data-tf="15">15s</button>
     <button class="tf-btn" data-tf="30">30s</button>
-    <button class="tf-btn" data-tf="60">1m</button>
+    <button class="tf-btn active" data-tf="60">1m</button>
     <button class="tf-btn" data-tf="300">5m</button>
   </div>
-  <span id="setup-badge" style="font-size:12px;font-weight:700;color:#f59e0b;"></span>
+  <span id="setup-badge" style="font-size:11px;font-weight:700;color:#f59e0b;"></span>
   <div id="pos-pill" class="pos-pill" style="display:none;"></div>
 </div>
 <div id="chart"></div>
 
 <script>
-let tfSecs = 15;
+let tfSecs = 60;
 let lastTicker = "";
 let priceLines = [];
 
 const chartEl = document.getElementById('chart');
 const chart = LightweightCharts.createChart(chartEl, {
   layout: { background: { type: 'solid', color: '#131722' }, textColor: '#d1d4dc' },
-  grid: { vertLines: { color: '#1f2937' }, horzLines: { color: '#1f2937' } },
+  grid: { vertLines: { color: '#1e222d' }, horzLines: { color: '#1e222d' } },
   crosshair: { mode: LightweightCharts.CrosshairMode.Normal },
   rightPriceScale: { borderColor: '#2a2e39', autoScale: true },
   timeScale: { borderColor: '#2a2e39', timeVisible: true, secondsVisible: true },
@@ -316,25 +390,42 @@ const candleSeries = chart.addCandlestickSeries({
   priceFormat: { type: 'price', precision: 4, minMove: 0.0001 },
 });
 
-const ema9Series = chart.addLineSeries({ color: '#38bdf8', lineWidth: 1.5, title: 'EMA 9', priceLineVisible: false });
-const ema21Series = chart.addLineSeries({ color: '#f59e0b', lineWidth: 1.5, title: 'EMA 21', priceLineVisible: false });
+const ema9Series = chart.addLineSeries({ color: '#38bdf8', lineWidth: 1.5, priceLineVisible: false });
+const ema21Series = chart.addLineSeries({ color: '#f59e0b', lineWidth: 1.5, priceLineVisible: false });
 
-window.addEventListener('resize', () => {
+function resizeChart() {
   chart.applyOptions({ width: chartEl.clientWidth, height: chartEl.clientHeight });
-});
+}
+window.addEventListener('resize', resizeChart);
 
 document.querySelectorAll('.tf-btn').forEach(btn => {
   btn.addEventListener('click', () => {
     document.querySelectorAll('.tf-btn').forEach(b => b.classList.remove('active'));
     btn.classList.add('active');
     tfSecs = parseInt(btn.dataset.tf, 10);
+    lastTicker = ""; // trigger fitContent on timeframe switch
     refresh();
   });
 });
 
-function buildCandles(ticks, step) {
+function buildCandles(hist, ticks, step) {
   const map = new Map();
-  for (const tk of ticks) {
+  // Seed with historical 1m candles when step >= 60s
+  if (hist && hist.length && step >= 60) {
+    for (const h of hist) {
+      const b = Math.floor(h.time / step) * step;
+      let c = map.get(b);
+      if (!c) {
+        c = { time: b, open: h.open, high: h.high, low: h.low, close: h.close };
+        map.set(b, c);
+      } else {
+        if (h.high > c.high) c.high = h.high;
+        if (h.low < c.low) c.low = h.low;
+        c.close = h.close;
+      }
+    }
+  }
+  for (const tk of (ticks || [])) {
     const b = Math.floor(tk.t / step) * step;
     let c = map.get(b);
     if (!c) {
@@ -369,11 +460,7 @@ async function refresh() {
     const res = await fetch('/api/chart');
     const data = await res.json();
 
-    document.getElementById('sym').textContent = data.short_symbol || data.ticker;
-    document.getElementById('lev').textContent = Math.round(data.leverage || 1) + 'x';
-    document.getElementById('title').textContent = data.title || '';
-
-    const candles = buildCandles(data.ticks || [], tfSecs);
+    const candles = buildCandles(data.hist_candles, data.ticks, tfSecs);
     if (candles.length) {
       candleSeries.setData(candles);
       ema9Series.setData(calcEma(candles, 9));
@@ -384,14 +471,13 @@ async function refresh() {
       }
     }
 
-    // Price lines for Active Position & Pending Limit
     clearPriceLines();
     const posEl = document.getElementById('pos-pill');
     if (data.active_pos) {
       const p = data.active_pos;
       posEl.style.display = 'inline-block';
       posEl.className = 'pos-pill ' + (p.unrealized_pnl_usd >= 0 ? 'pos-win' : 'pos-loss');
-      posEl.textContent = `${p.side} ${p.qty} | ${p.unrealized_bps >= 0 ? '+' : ''}${p.unrealized_bps.toFixed(1)} bps ($${p.unrealized_pnl_usd >= 0 ? '+' : ''}${p.unrealized_pnl_usd.toFixed(4)})`;
+      posEl.textContent = `${p.side} ${p.qty} | ${p.unrealized_bps >= 0 ? '+' : ''}${p.unrealized_bps.toFixed(1)}b ($${p.unrealized_pnl_usd >= 0 ? '+' : ''}${p.unrealized_pnl_usd.toFixed(4)})`;
 
       priceLines.push(candleSeries.createPriceLine({ price: p.entry_price, color: '#f59e0b', lineWidth: 2, lineStyle: 0, title: `ENTRY ${p.side}` }));
       if (p.tp_price > 0) priceLines.push(candleSeries.createPriceLine({ price: p.tp_price, color: '#26a69a', lineWidth: 1.5, lineStyle: 2, title: 'TP' }));
@@ -403,7 +489,6 @@ async function refresh() {
       priceLines.push(candleSeries.createPriceLine({ price: data.pending.price, color: '#38bdf8', lineWidth: 1.5, lineStyle: 3, title: `LIMIT ${data.pending.side}` }));
     }
 
-    // Trade & Bot Setup Markers directly on TradingView candles
     const markers = [];
     const minT = candles.length ? candles[0].time : 0;
     const maxT = candles.length ? candles[candles.length - 1].time : 0;
@@ -450,7 +535,7 @@ async function refresh() {
         time: maxT, position: isLong ? 'belowBar' : 'aboveBar',
         color: '#f59e0b',
         shape: isLong ? 'arrowUp' : 'arrowDown',
-        text: `⚡ ${data.setup.direction} SETUP`,
+        text: `⚡ ${data.setup.direction}`,
       });
     } else {
       setupEl.textContent = '';

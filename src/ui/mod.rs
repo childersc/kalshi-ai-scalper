@@ -78,6 +78,16 @@ pub struct ScalperApp {
     last_window_state: Option<WindowState>,
     last_window_save: std::time::Instant,
 
+    // Embedded TradingView WebView2 (Windows native child viewport)
+    #[cfg(target_os = "windows")]
+    tv_webview: Option<wry::WebView>,
+    #[cfg(target_os = "windows")]
+    tv_webview_failed: bool,
+    #[cfg(target_os = "windows")]
+    last_tv_rect: Option<egui::Rect>,
+    #[cfg(target_os = "windows")]
+    last_tv_visible: bool,
+
     // Modals
     show_settings: bool,
     show_pem_editor: bool,
@@ -116,6 +126,14 @@ impl ScalperApp {
             bottom_tab: BottomTab::ClosedTrades,
             last_window_state: saved_ws,
             last_window_save: std::time::Instant::now(),
+            #[cfg(target_os = "windows")]
+            tv_webview: None,
+            #[cfg(target_os = "windows")]
+            tv_webview_failed: false,
+            #[cfg(target_os = "windows")]
+            last_tv_rect: None,
+            #[cfg(target_os = "windows")]
+            last_tv_visible: false,
             show_settings: false,
             show_pem_editor: false,
             settings_draft: cfg,
@@ -129,6 +147,60 @@ impl ScalperApp {
             reset_paper_amt: "12.00".into(),
             json_patch_input: String::new(),
             json_patch_status: (String::new(), false),
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    fn sync_embedded_tv(&mut self, frame: &eframe::Frame, rect: Option<egui::Rect>) {
+        let modal_open = self.show_settings
+            || self.show_pem_editor
+            || self.show_kill_confirm
+            || self.show_live_start_confirm
+            || self.show_reset_paper
+            || self.show_update_modal;
+
+        let target_rect = if modal_open { None } else { rect };
+
+        if let Some(r) = target_rect {
+            if r.width() < 50.0 || r.height() < 50.0 {
+                return;
+            }
+            let bounds = wry::Rect {
+                position: wry::dpi::LogicalPosition::new(r.min.x as f64, r.min.y as f64).into(),
+                size: wry::dpi::LogicalSize::new(r.width() as f64, r.height() as f64).into(),
+            };
+            if self.tv_webview.is_none() && !self.tv_webview_failed {
+                let url = format!("http://127.0.0.1:{}", crate::tv_server::TV_PORT);
+                match wry::WebViewBuilder::new()
+                    .with_url(&url)
+                    .with_bounds(bounds)
+                    .with_background_color((19, 23, 34, 255))
+                    .build_as_child(frame)
+                {
+                    Ok(wv) => {
+                        self.tv_webview = Some(wv);
+                        self.last_tv_rect = Some(r);
+                        self.last_tv_visible = true;
+                    }
+                    Err(_) => {
+                        self.tv_webview_failed = true;
+                    }
+                }
+            } else if let Some(ref wv) = self.tv_webview {
+                if self.last_tv_rect != Some(r) {
+                    let _ = wv.set_bounds(bounds);
+                    self.last_tv_rect = Some(r);
+                }
+                if !self.last_tv_visible {
+                    let _ = wv.set_visible(true);
+                    self.last_tv_visible = true;
+                }
+            }
+        } else if let Some(ref wv) = self.tv_webview {
+            if self.last_tv_visible {
+                let _ = wv.set_visible(false);
+                self.last_tv_visible = false;
+            }
         }
     }
 
@@ -187,7 +259,7 @@ impl ScalperApp {
 }
 
 impl eframe::App for ScalperApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.persist_window_state_if_changed(ctx);
 
         // Smooth live refresh (100ms when open position/countdown or running, 250ms idle feed)
@@ -204,7 +276,12 @@ impl eframe::App for ScalperApp {
         self.render_watchlist_bar(ctx, &snap);
         self.render_left_panel(ctx, &snap);
         self.render_right_panel(ctx, &snap);
-        self.render_center_panel(ctx, &snap);
+        let tv_rect = self.render_center_panel(ctx, &snap);
+
+        #[cfg(target_os = "windows")]
+        self.sync_embedded_tv(frame, tv_rect);
+        #[cfg(not(target_os = "windows"))]
+        let _ = (frame, tv_rect);
 
         if self.show_settings {
             self.render_settings_window(ctx, &snap);
@@ -1475,7 +1552,8 @@ impl ScalperApp {
             });
     }
 
-    fn render_center_panel(&mut self, ctx: &egui::Context, snap: &AppSnapshot) {
+    fn render_center_panel(&mut self, ctx: &egui::Context, snap: &AppSnapshot) -> Option<egui::Rect> {
+        let mut tv_rect: Option<egui::Rect> = None;
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(BG_CANVAS).inner_margin(egui::Margin::same(8)))
             .show(ctx, |ui| {
@@ -1663,7 +1741,23 @@ impl ScalperApp {
                     .show(ui, |ui| {
                         match self.chart_tab {
                             ChartTab::LivePrice => {
-                                tv_chart::render_tv_chart(ui, snap, &mut self.tv_chart, chart_h);
+                                #[cfg(target_os = "windows")]
+                                {
+                                    if !self.tv_webview_failed {
+                                        let avail_w = ui.available_width().max(200.0);
+                                        let (rect, _) = ui.allocate_exact_size(
+                                            Vec2::new(avail_w, chart_h),
+                                            egui::Sense::hover(),
+                                        );
+                                        tv_rect = Some(rect);
+                                    } else {
+                                        tv_chart::render_tv_chart(ui, snap, &mut self.tv_chart, chart_h);
+                                    }
+                                }
+                                #[cfg(not(target_os = "windows"))]
+                                {
+                                    tv_chart::render_tv_chart(ui, snap, &mut self.tv_chart, chart_h);
+                                }
                             }
                             ChartTab::EquityCurve => {
                                 let pts: PlotPoints = snap
@@ -1922,6 +2016,7 @@ impl ScalperApp {
                             });
                     });
             });
+        tv_rect
     }
 
     fn render_settings_window(&mut self, ctx: &egui::Context, snap: &AppSnapshot) {
