@@ -2029,7 +2029,10 @@ impl ScalperApp {
                                                     let pk = if t.peak_bps > 0.0 { t.peak_bps } else { t.move_bps.max(0.0) };
                                                     ui.label(RichText::new(local_ts).small().monospace().color(TEXT_MUTED));
                                                     ui.label(RichText::new(&t.result).small().strong().monospace().color(rc));
-                                                    ui.label(RichText::new(&t.ticker).small().monospace());
+                                                    ui.horizontal(|ui| {
+                                                        icons::draw_instrument_icon(ui, &t.ticker, 14.0);
+                                                        ui.label(RichText::new(icons::short_symbol(&t.ticker)).small().strong().color(TEXT_PRI));
+                                                    });
                                                     ui.label(RichText::new(&t.side).small().monospace().color(if t.side == "LONG" { GREEN } else { RED }));
                                                     ui.label(RichText::new(exit_style).small().strong().monospace().color(style_col));
                                                     ui.label(RichText::new(format!("{:.2}", t.qty)).small().monospace());
@@ -2060,7 +2063,10 @@ impl ScalperApp {
                                             ui.label(RichText::new(local_ts).small().monospace().color(TEXT_MUTED));
                                             ui.label(RichText::new(&e.mode).small().monospace());
                                             ui.label(RichText::new(&e.action).small().monospace());
-                                            ui.label(RichText::new(&e.ticker).small().monospace());
+                                            ui.horizontal(|ui| {
+                                                icons::draw_instrument_icon(ui, &e.ticker, 14.0);
+                                                ui.label(RichText::new(icons::short_symbol(&e.ticker)).small().strong().color(TEXT_PRI));
+                                            });
                                             ui.label(RichText::new(&e.side).small().monospace().color(if e.side == "LONG" { GREEN } else { RED }));
                                             ui.label(RichText::new(&e.style).small().monospace());
                                             ui.label(RichText::new(format!("{:.2}", e.qty)).small().monospace());

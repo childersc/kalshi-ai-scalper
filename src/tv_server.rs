@@ -403,15 +403,28 @@ const TV_HTML: &str = r##"<!DOCTYPE html>
   html, body { width: 100%; height: 100%; background: #131722; color: #d1d4dc; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; overflow: hidden; }
   #topbar {
     height: 32px; display: flex; align-items: center; gap: 6px; padding: 0 10px;
-    background: #1a1e29; border-bottom: 1px solid #2a2e39; font-size: 12px;
+    background: #1a1e29; border-bottom: 1px solid #2a2e39; font-size: 12px; position: relative;
   }
-  .tf-group { display: flex; gap: 3px; }
+  .tf-group { display: flex; gap: 3px; align-items: center; }
   .tf-btn, .ctrl-btn {
     background: #252a36; color: #9ca3af; border: none; border-radius: 3px;
     padding: 2px 7px; cursor: pointer; font-size: 11px; font-weight: 600;
   }
   .tf-btn.active, .ctrl-btn.active { background: #2962ff; color: #fff; }
-  .ctrl-btn:hover { background: #363c4e; color: #fff; }
+  .ctrl-btn:hover, .tf-btn:hover { background: #363c4e; color: #fff; }
+  #tf-dropdown {
+    display: none; position: fixed; top: 34px; left: 10px; z-index: 1000;
+    min-width: 145px; background: #1e222d; border: 1px solid #363c4e; border-radius: 6px;
+    box-shadow: 0 8px 24px rgba(0,0,0,0.6); padding: 4px 0; font-size: 12px;
+  }
+  .tf-dd-row {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 5px 10px; cursor: pointer; color: #d1d4dc;
+  }
+  .tf-dd-row:hover { background: #2a2e39; }
+  .tf-dd-row.active { color: #38bdf8; font-weight: 700; }
+  .tf-star { color: #6b7280; font-size: 13px; padding: 0 4px; cursor: pointer; }
+  .tf-star.starred { color: #f59e0b; }
   .pos-pill { margin-left: auto; padding: 2px 8px; border-radius: 4px; font-weight: 700; font-family: monospace; font-size: 11px; }
   .pos-win { background: rgba(38,166,154,0.2); color: #26a69a; border: 1px solid #26a69a; }
   .pos-loss { background: rgba(239,83,80,0.2); color: #ef5350; border: 1px solid #ef5350; }
@@ -431,18 +444,14 @@ const TV_HTML: &str = r##"<!DOCTYPE html>
 </head>
 <body>
 <div id="topbar">
-  <div class="tf-group">
-    <button class="tf-btn" data-tf="5">5s</button>
-    <button class="tf-btn" data-tf="15">15s</button>
-    <button class="tf-btn" data-tf="30">30s</button>
-    <button class="tf-btn active" data-tf="60">1m</button>
-    <button class="tf-btn" data-tf="300">5m</button>
-  </div>
+  <div class="tf-group" id="tf-fav-bar"></div>
+  <button class="ctrl-btn" id="btn-tf-dd" title="All Timeframes (star to pin to toolbar)">▾</button>
   <button class="ctrl-btn" id="btn-reset" title="Reset zoom and center candles">↺ Reset View</button>
   <button class="ctrl-btn active" id="btn-autoscale" title="Toggle automatic Y-axis price scaling">Auto Scale: ON</button>
   <span id="setup-badge" style="font-size:11px;font-weight:700;color:#f59e0b;margin-left:4px;"></span>
   <div id="pos-pill" class="pos-pill" style="display:none;"></div>
 </div>
+<div id="tf-dropdown"></div>
 <div id="chart-wrap">
   <div id="chart"></div>
   <canvas id="overlay"></canvas>
@@ -453,8 +462,25 @@ const TV_HTML: &str = r##"<!DOCTYPE html>
 </div>
 
 <script>
+const ALL_TFS = [
+  { secs: 5, label: '5s' },
+  { secs: 15, label: '15s' },
+  { secs: 30, label: '30s' },
+  { secs: 60, label: '1m' },
+  { secs: 180, label: '3m' },
+  { secs: 300, label: '5m' },
+  { secs: 900, label: '15m' },
+  { secs: 1800, label: '30m' },
+  { secs: 3600, label: '1h' },
+];
+let favTfs = [15, 60, 300, 900];
+try {
+  const savedFav = JSON.parse(localStorage.getItem('tv_fav_tfs') || 'null');
+  if (Array.isArray(savedFav) && savedFav.length) favTfs = savedFav;
+} catch (e) {}
+
 let tfSecs = parseInt(localStorage.getItem('tv_last_tf') || '60', 10);
-if (![5, 15, 30, 60, 300].includes(tfSecs)) tfSecs = 60;
+if (!ALL_TFS.some(t => t.secs === tfSecs)) tfSecs = 60;
 let autoScale = true;
 let lastTicker = "";
 let lastSeriesLen = 0;
@@ -466,7 +492,78 @@ const chartWrap = document.getElementById('chart-wrap');
 const chartEl = document.getElementById('chart');
 const overlayEl = document.getElementById('overlay');
 const ctxMenu = document.getElementById('ctx-menu');
+const tfDropdown = document.getElementById('tf-dropdown');
+const tfFavBar = document.getElementById('tf-fav-bar');
 const ctx2d = overlayEl.getContext('2d');
+
+function selectTimeframe(secs) {
+  saveViewportSettings();
+  tfSecs = secs;
+  try { localStorage.setItem('tv_last_tf', String(tfSecs)); } catch (e) {}
+  lastTicker = "";
+  lastSeriesLen = 0;
+  renderTimeframeControls();
+  refresh();
+}
+
+function toggleFavTf(secs) {
+  if (favTfs.includes(secs)) {
+    if (favTfs.length > 1) favTfs = favTfs.filter(s => s !== secs);
+  } else {
+    favTfs.push(secs);
+    favTfs.sort((a, b) => a - b);
+  }
+  try { localStorage.setItem('tv_fav_tfs', JSON.stringify(favTfs)); } catch (e) {}
+  renderTimeframeControls();
+}
+
+function renderTimeframeControls() {
+  tfFavBar.innerHTML = '';
+  const shown = favTfs.includes(tfSecs) ? favTfs : [...favTfs, tfSecs].sort((a, b) => a - b);
+  for (const s of shown) {
+    const info = ALL_TFS.find(t => t.secs === s);
+    if (!info) continue;
+    const btn = document.createElement('button');
+    btn.className = 'tf-btn' + (s === tfSecs ? ' active' : '');
+    btn.textContent = info.label;
+    btn.onclick = () => selectTimeframe(s);
+    tfFavBar.appendChild(btn);
+  }
+
+  tfDropdown.innerHTML = '';
+  for (const t of ALL_TFS) {
+    const row = document.createElement('div');
+    row.className = 'tf-dd-row' + (t.secs === tfSecs ? ' active' : '');
+    const lbl = document.createElement('span');
+    lbl.textContent = t.label;
+    lbl.style.flex = '1';
+    lbl.onclick = () => {
+      tfDropdown.style.display = 'none';
+      selectTimeframe(t.secs);
+    };
+    const star = document.createElement('span');
+    const isFav = favTfs.includes(t.secs);
+    star.className = 'tf-star' + (isFav ? ' starred' : '');
+    star.textContent = isFav ? '★' : '☆';
+    star.title = isFav ? 'Remove from toolbar' : 'Pin to toolbar';
+    star.onclick = (e) => {
+      e.stopPropagation();
+      toggleFavTf(t.secs);
+    };
+    row.appendChild(lbl);
+    row.appendChild(star);
+    tfDropdown.appendChild(row);
+  }
+}
+
+document.getElementById('btn-tf-dd').addEventListener('click', (e) => {
+  e.stopPropagation();
+  const rect = e.target.getBoundingClientRect();
+  tfDropdown.style.left = rect.left + 'px';
+  tfDropdown.style.top = (rect.bottom + 2) + 'px';
+  tfDropdown.style.display = tfDropdown.style.display === 'block' ? 'none' : 'block';
+});
+renderTimeframeControls();
 
 const chart = LightweightCharts.createChart(chartEl, {
   layout: { background: { type: 'solid', color: '#131722' }, textColor: '#d1d4dc' },
@@ -541,11 +638,6 @@ function resetChartView() {
   setTimeout(drawOverlay, 30);
 }
 
-// Highlight active timeframe button on load
-document.querySelectorAll('.tf-btn').forEach(b => {
-  b.classList.toggle('active', parseInt(b.dataset.tf, 10) === tfSecs);
-});
-
 function drawOverlay() {
   const dpr = window.devicePixelRatio || 1;
   const w = chartEl.clientWidth;
@@ -591,16 +683,19 @@ chart.timeScale().subscribeVisibleLogicalRangeChange(() => {
 });
 chart.timeScale().subscribeSizeChange(drawOverlay);
 
-// Right-click context menu on chart
 chartWrap.addEventListener('contextmenu', (e) => {
   e.preventDefault();
+  tfDropdown.style.display = 'none';
   ctxMenu.style.display = 'block';
   const x = Math.min(e.clientX, window.innerWidth - 175);
   const y = Math.min(e.clientY, window.innerHeight - 75);
   ctxMenu.style.left = x + 'px';
   ctxMenu.style.top = y + 'px';
 });
-window.addEventListener('click', () => { ctxMenu.style.display = 'none'; });
+window.addEventListener('click', () => {
+  ctxMenu.style.display = 'none';
+  tfDropdown.style.display = 'none';
+});
 document.getElementById('ctx-reset').addEventListener('click', resetChartView);
 document.getElementById('ctx-autoscale').addEventListener('click', () => {
   autoScale = !autoScale;
@@ -617,19 +712,6 @@ document.getElementById('btn-autoscale').addEventListener('click', () => {
   chart.priceScale('right').applyOptions({ autoScale });
   saveViewportSettings();
   setTimeout(drawOverlay, 30);
-});
-
-document.querySelectorAll('.tf-btn').forEach(btn => {
-  btn.addEventListener('click', () => {
-    saveViewportSettings();
-    document.querySelectorAll('.tf-btn').forEach(b => b.classList.remove('active'));
-    btn.classList.add('active');
-    tfSecs = parseInt(btn.dataset.tf, 10);
-    try { localStorage.setItem('tv_last_tf', String(tfSecs)); } catch (e) {}
-    lastTicker = "";
-    lastSeriesLen = 0;
-    refresh();
-  });
 });
 
 function buildCandles(hist, ticks, step) {
@@ -735,8 +817,9 @@ async function refresh() {
         priceLines.push(candleSeries.createPriceLine({ price: data.pending.price, color: '#38bdf8', lineWidth: 1.5, lineStyle: 3, title: `LIMIT ${data.pending.side}` }));
       }
       if (data.is_ranging && data.range_high > 0 && data.range_low > 0) {
-        priceLines.push(candleSeries.createPriceLine({ price: data.range_high, color: '#a855f7', lineWidth: 1.5, lineStyle: 2, title: 'HTF RANGE TOP' }));
-        priceLines.push(candleSeries.createPriceLine({ price: data.range_low, color: '#a855f7', lineWidth: 1.5, lineStyle: 2, title: 'HTF RANGE BOT' }));
+        const rngTf = (data.hist_candles && data.hist_candles.length >= 15) ? '45m' : '3m';
+        priceLines.push(candleSeries.createPriceLine({ price: data.range_high, color: '#a855f7', lineWidth: 1.5, lineStyle: 2, title: `${rngTf} RANGE TOP` }));
+        priceLines.push(candleSeries.createPriceLine({ price: data.range_low, color: '#a855f7', lineWidth: 1.5, lineStyle: 2, title: `${rngTf} RANGE BOT` }));
       }
     }
 
