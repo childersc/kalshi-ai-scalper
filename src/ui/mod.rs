@@ -1997,15 +1997,18 @@ impl ScalperApp {
                                 match self.bottom_tab {
                                 BottomTab::ClosedTrades => {
                                     if snap.recent_closed_trades.is_empty() {
-                                        ui.label(RichText::new("No closed trades yet. Click Start Bot or run a quick paper scalp!").small().color(TEXT_MUTED));
+                                        ui.label(RichText::new("No closed trades yet. Click Start Bot or run a quick paper scalp!").size(12.5).color(TEXT_MUTED));
                                     } else {
+                                        let avail_w = ui.available_width().max(800.0);
+                                        let col_min = ((avail_w - 220.0) / 13.0).max(58.0);
+                                        let col_gap = (avail_w / 65.0).clamp(14.0, 26.0);
                                         egui::Grid::new("closed_trades_grid")
                                             .striped(true)
-                                            .min_col_width(52.0)
-                                            .spacing([14.0, 4.0])
+                                            .min_col_width(col_min)
+                                            .spacing([col_gap, 6.0])
                                             .show(ui, |ui| {
                                                 for h in ["Date/Time", "Result", "Perp", "Side", "Exit Type", "Qty", "Entry → Exit", "Move", "Peak", "Hold", "Fees", "Net P&L", "Exit Reason"] {
-                                                    ui.label(RichText::new(h).small().strong().color(TEXT_MUTED));
+                                                    ui.label(RichText::new(h).size(12.0).strong().color(TEXT_MUTED));
                                                 }
                                                 ui.end_row();
                                                 for t in &snap.recent_closed_trades {
@@ -2032,31 +2035,34 @@ impl ScalperApp {
                                                         AMBER
                                                     };
                                                     let pk = if t.peak_bps > 0.0 { t.peak_bps } else { t.move_bps.max(0.0) };
-                                                    ui.label(RichText::new(local_ts).small().monospace().color(TEXT_MUTED));
-                                                    ui.label(RichText::new(&t.result).small().strong().monospace().color(rc));
+                                                    ui.label(RichText::new(local_ts).size(12.5).monospace().color(TEXT_MUTED));
+                                                    ui.label(RichText::new(&t.result).size(12.5).strong().monospace().color(rc));
                                                     ui.horizontal(|ui| {
-                                                        icons::draw_instrument_icon(ui, &t.ticker, 14.0);
-                                                        ui.label(RichText::new(icons::short_symbol(&t.ticker)).small().strong().color(TEXT_PRI));
+                                                        icons::draw_instrument_icon(ui, &t.ticker, 16.0);
+                                                        ui.label(RichText::new(icons::short_symbol(&t.ticker)).size(12.5).strong().color(TEXT_PRI));
                                                     });
-                                                    ui.label(RichText::new(&t.side).small().monospace().color(if t.side == "LONG" { GREEN } else { RED }));
-                                                    ui.label(RichText::new(exit_style).small().strong().monospace().color(style_col));
-                                                    ui.label(RichText::new(format!("{:.2}", t.qty)).small().monospace());
-                                                    ui.label(RichText::new(format!("${:.4} → ${:.4}", t.entry_price, t.exit_price)).small().monospace());
-                                                    ui.label(RichText::new(format!("{:+.1}bps", t.move_bps)).small().monospace().color(if t.move_bps >= 0.0 { GREEN } else { RED }));
-                                                    ui.label(RichText::new(format!("+{:.1}bps", pk)).small().monospace().color(CYAN));
-                                                    ui.label(RichText::new(format!("{:.0}s", t.hold_seconds)).small().monospace());
-                                                    ui.label(RichText::new(format!("${:.4}", t.total_fees_usd)).small().monospace().color(TEXT_MUTED));
-                                                    ui.label(RichText::new(format!("${:+.4}", t.net_pnl_usd)).small().strong().monospace().color(rc));
-                                                    ui.label(RichText::new(&t.exit_reason).small().color(TEXT_MUTED));
+                                                    ui.label(RichText::new(&t.side).size(12.5).monospace().color(if t.side == "LONG" { GREEN } else { RED }));
+                                                    ui.label(RichText::new(exit_style).size(12.5).strong().monospace().color(style_col));
+                                                    ui.label(RichText::new(format!("{:.2}", t.qty)).size(12.5).monospace());
+                                                    ui.label(RichText::new(format!("${:.4} → ${:.4}", t.entry_price, t.exit_price)).size(12.5).monospace());
+                                                    ui.label(RichText::new(format!("{:+.1}bps", t.move_bps)).size(12.5).monospace().color(if t.move_bps >= 0.0 { GREEN } else { RED }));
+                                                    ui.label(RichText::new(format!("+{:.1}bps", pk)).size(12.5).monospace().color(CYAN));
+                                                    ui.label(RichText::new(format!("{:.0}s", t.hold_seconds)).size(12.5).monospace());
+                                                    ui.label(RichText::new(format!("${:.4}", t.total_fees_usd)).size(12.5).monospace().color(TEXT_MUTED));
+                                                    ui.label(RichText::new(format!("${:+.4}", t.net_pnl_usd)).size(12.5).strong().monospace().color(rc));
+                                                    ui.label(RichText::new(&t.exit_reason).size(12.0).color(TEXT_MUTED));
                                                     ui.end_row();
                                                 }
                                             });
                                     }
                                 }
                                 BottomTab::Executions => {
-                                    egui::Grid::new("execs_grid").striped(true).spacing([10.0, 4.0]).show(ui, |ui| {
+                                    let avail_w = ui.available_width().max(800.0);
+                                    let col_min = ((avail_w - 180.0) / 10.0).max(68.0);
+                                    let col_gap = (avail_w / 55.0).clamp(14.0, 26.0);
+                                    egui::Grid::new("execs_grid").striped(true).min_col_width(col_min).spacing([col_gap, 6.0]).show(ui, |ui| {
                                         for h in ["Date/Time", "Mode", "Action", "Perp", "Side", "Style", "Qty", "Price", "Fee", "Reason"] {
-                                            ui.label(RichText::new(h).small().strong().color(TEXT_MUTED));
+                                            ui.label(RichText::new(h).size(12.0).strong().color(TEXT_MUTED));
                                         }
                                         ui.end_row();
                                         for e in &snap.recent_executions {
@@ -2065,19 +2071,19 @@ impl ScalperApp {
                                                 .with_timezone(&chrono::Local)
                                                 .format("%m/%d %H:%M:%S")
                                                 .to_string();
-                                            ui.label(RichText::new(local_ts).small().monospace().color(TEXT_MUTED));
-                                            ui.label(RichText::new(&e.mode).small().monospace());
-                                            ui.label(RichText::new(&e.action).small().monospace());
+                                            ui.label(RichText::new(local_ts).size(12.5).monospace().color(TEXT_MUTED));
+                                            ui.label(RichText::new(&e.mode).size(12.5).monospace());
+                                            ui.label(RichText::new(&e.action).size(12.5).monospace());
                                             ui.horizontal(|ui| {
-                                                icons::draw_instrument_icon(ui, &e.ticker, 14.0);
-                                                ui.label(RichText::new(icons::short_symbol(&e.ticker)).small().strong().color(TEXT_PRI));
+                                                icons::draw_instrument_icon(ui, &e.ticker, 16.0);
+                                                ui.label(RichText::new(icons::short_symbol(&e.ticker)).size(12.5).strong().color(TEXT_PRI));
                                             });
-                                            ui.label(RichText::new(&e.side).small().monospace().color(if e.side == "LONG" { GREEN } else { RED }));
-                                            ui.label(RichText::new(&e.style).small().monospace());
-                                            ui.label(RichText::new(format!("{:.2}", e.qty)).small().monospace());
-                                            ui.label(RichText::new(format!("${:.4}", e.price)).small().monospace());
-                                            ui.label(RichText::new(format!("${:.4}", e.fee_usd)).small().monospace());
-                                            ui.label(RichText::new(&e.trigger_reason).small().color(TEXT_MUTED));
+                                            ui.label(RichText::new(&e.side).size(12.5).monospace().color(if e.side == "LONG" { GREEN } else { RED }));
+                                            ui.label(RichText::new(&e.style).size(12.5).monospace());
+                                            ui.label(RichText::new(format!("{:.2}", e.qty)).size(12.5).monospace());
+                                            ui.label(RichText::new(format!("${:.4}", e.price)).size(12.5).monospace());
+                                            ui.label(RichText::new(format!("${:.4}", e.fee_usd)).size(12.5).monospace());
+                                            ui.label(RichText::new(&e.trigger_reason).size(12.0).color(TEXT_MUTED));
                                             ui.end_row();
                                         }
                                     });
