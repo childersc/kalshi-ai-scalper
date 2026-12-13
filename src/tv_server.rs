@@ -384,19 +384,22 @@ const TV_HTML: &str = r##"<!DOCTYPE html>
   * { box-sizing: border-box; margin: 0; padding: 0; }
   html, body { width: 100%; height: 100%; background: #131722; color: #d1d4dc; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; overflow: hidden; }
   #topbar {
-    height: 32px; display: flex; align-items: center; gap: 8px; padding: 0 10px;
+    height: 32px; display: flex; align-items: center; gap: 6px; padding: 0 10px;
     background: #1a1e29; border-bottom: 1px solid #2a2e39; font-size: 12px;
   }
   .tf-group { display: flex; gap: 3px; }
-  .tf-btn {
+  .tf-btn, .ctrl-btn {
     background: #252a36; color: #9ca3af; border: none; border-radius: 3px;
     padding: 2px 7px; cursor: pointer; font-size: 11px; font-weight: 600;
   }
-  .tf-btn.active { background: #2962ff; color: #fff; }
+  .tf-btn.active, .ctrl-btn.active { background: #2962ff; color: #fff; }
+  .ctrl-btn:hover { background: #363c4e; color: #fff; }
   .pos-pill { margin-left: auto; padding: 2px 8px; border-radius: 4px; font-weight: 700; font-family: monospace; font-size: 11px; }
   .pos-win { background: rgba(38,166,154,0.2); color: #26a69a; border: 1px solid #26a69a; }
   .pos-loss { background: rgba(239,83,80,0.2); color: #ef5350; border: 1px solid #ef5350; }
-  #chart { width: 100%; height: calc(100% - 32px); }
+  #chart-wrap { position: relative; width: 100%; height: calc(100% - 32px); }
+  #chart { width: 100%; height: 100%; }
+  #overlay { position: absolute; top: 0; left: 0; width: 100%; height: 100%; pointer-events: none; z-index: 10; }
 </style>
 </head>
 <body>
@@ -408,17 +411,27 @@ const TV_HTML: &str = r##"<!DOCTYPE html>
     <button class="tf-btn active" data-tf="60">1m</button>
     <button class="tf-btn" data-tf="300">5m</button>
   </div>
-  <span id="setup-badge" style="font-size:11px;font-weight:700;color:#f59e0b;"></span>
+  <button class="ctrl-btn" id="btn-reset" title="Reset zoom and center candles">↺ Reset View</button>
+  <button class="ctrl-btn active" id="btn-autoscale" title="Toggle automatic Y-axis price scaling">Auto Scale: ON</button>
+  <span id="setup-badge" style="font-size:11px;font-weight:700;color:#f59e0b;margin-left:4px;"></span>
   <div id="pos-pill" class="pos-pill" style="display:none;"></div>
 </div>
-<div id="chart"></div>
+<div id="chart-wrap">
+  <div id="chart"></div>
+  <canvas id="overlay"></canvas>
+</div>
 
 <script>
 let tfSecs = 60;
+let autoScale = true;
 let lastTicker = "";
 let priceLines = [];
+let candleTicks = []; // { time, price, color } for blue entry / green TP / red SL candle-overhang lines
 
 const chartEl = document.getElementById('chart');
+const overlayEl = document.getElementById('overlay');
+const ctx2d = overlayEl.getContext('2d');
+
 const chart = LightweightCharts.createChart(chartEl, {
   layout: { background: { type: 'solid', color: '#131722' }, textColor: '#d1d4dc' },
   grid: { vertLines: { color: '#1e222d' }, horzLines: { color: '#1e222d' } },
@@ -437,24 +450,76 @@ const candleSeries = chart.addCandlestickSeries({
 const ema9Series = chart.addLineSeries({ color: '#38bdf8', lineWidth: 1.5, priceLineVisible: false });
 const ema21Series = chart.addLineSeries({ color: '#f59e0b', lineWidth: 1.5, priceLineVisible: false });
 
+function drawOverlay() {
+  const dpr = window.devicePixelRatio || 1;
+  const w = chartEl.clientWidth;
+  const h = chartEl.clientHeight;
+  if (overlayEl.width !== Math.floor(w * dpr) || overlayEl.height !== Math.floor(h * dpr)) {
+    overlayEl.width = Math.floor(w * dpr);
+    overlayEl.height = Math.floor(h * dpr);
+  }
+  ctx2d.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx2d.clearRect(0, 0, w, h);
+
+  if (!candleTicks.length) return;
+  const ts = chart.timeScale();
+  const halfLen = 13; // sticks slightly out of each side of the candle
+
+  for (const item of candleTicks) {
+    const x = ts.timeToCoordinate(item.time);
+    const y = candleSeries.priceToCoordinate(item.price);
+    if (x === null || y === null || !Number.isFinite(x) || !Number.isFinite(y)) continue;
+    ctx2d.save();
+    ctx2d.strokeStyle = item.color;
+    ctx2d.lineWidth = 2.5;
+    ctx2d.lineCap = 'round';
+    ctx2d.beginPath();
+    ctx2d.moveTo(x - halfLen, y);
+    ctx2d.lineTo(x + halfLen, y);
+    ctx2d.stroke();
+    ctx2d.restore();
+  }
+}
+
 function resizeChart() {
   chart.applyOptions({ width: chartEl.clientWidth, height: chartEl.clientHeight });
+  drawOverlay();
 }
 window.addEventListener('resize', resizeChart);
+chart.timeScale().subscribeVisibleLogicalRangeChange(drawOverlay);
+chart.timeScale().subscribeSizeChange(drawOverlay);
+
+document.getElementById('btn-reset').addEventListener('click', () => {
+  autoScale = true;
+  const asBtn = document.getElementById('btn-autoscale');
+  asBtn.classList.add('active');
+  asBtn.textContent = 'Auto Scale: ON';
+  chart.priceScale('right').applyOptions({ autoScale: true });
+  chart.timeScale().fitContent();
+  setTimeout(drawOverlay, 30);
+});
+
+document.getElementById('btn-autoscale').addEventListener('click', () => {
+  autoScale = !autoScale;
+  const asBtn = document.getElementById('btn-autoscale');
+  asBtn.classList.toggle('active', autoScale);
+  asBtn.textContent = autoScale ? 'Auto Scale: ON' : 'Auto Scale: OFF';
+  chart.priceScale('right').applyOptions({ autoScale });
+  setTimeout(drawOverlay, 30);
+});
 
 document.querySelectorAll('.tf-btn').forEach(btn => {
   btn.addEventListener('click', () => {
     document.querySelectorAll('.tf-btn').forEach(b => b.classList.remove('active'));
     btn.classList.add('active');
     tfSecs = parseInt(btn.dataset.tf, 10);
-    lastTicker = ""; // trigger fitContent on timeframe switch
+    lastTicker = "";
     refresh();
   });
 });
 
 function buildCandles(hist, ticks, step) {
   const map = new Map();
-  // Seed with historical 1m candles when step >= 60s
   if (hist && hist.length && step >= 60) {
     for (const h of hist) {
       const b = Math.floor(h.time / step) * step;
@@ -511,6 +576,7 @@ async function refresh() {
       ema21Series.setData(calcEma(candles, 21));
       if (data.ticker !== lastTicker) {
         lastTicker = data.ticker;
+        chart.priceScale('right').applyOptions({ autoScale });
         chart.timeScale().fitContent();
       }
     }
@@ -523,9 +589,10 @@ async function refresh() {
       posEl.className = 'pos-pill ' + (p.unrealized_pnl_usd >= 0 ? 'pos-win' : 'pos-loss');
       posEl.textContent = `${p.side} ${p.qty} | ${p.unrealized_bps >= 0 ? '+' : ''}${p.unrealized_bps.toFixed(1)}b ($${p.unrealized_pnl_usd >= 0 ? '+' : ''}${p.unrealized_pnl_usd.toFixed(4)})`;
 
-      priceLines.push(candleSeries.createPriceLine({ price: p.entry_price, color: '#f59e0b', lineWidth: 2, lineStyle: 0, title: `ENTRY ${p.side}` }));
-      if (p.tp_price > 0) priceLines.push(candleSeries.createPriceLine({ price: p.tp_price, color: '#26a69a', lineWidth: 1.5, lineStyle: 2, title: 'TP' }));
-      if (p.sl_price > 0) priceLines.push(candleSeries.createPriceLine({ price: p.sl_price, color: '#ef5350', lineWidth: 1.5, lineStyle: 2, title: 'SL' }));
+      // Read-only Entry (Blue), Take Profit (Green), Stop Loss (Red) lines
+      priceLines.push(candleSeries.createPriceLine({ price: p.entry_price, color: '#3b82f6', lineWidth: 2, lineStyle: 0, title: `ENTRY ${p.side}` }));
+      if (p.tp_price > 0) priceLines.push(candleSeries.createPriceLine({ price: p.tp_price, color: '#22c55e', lineWidth: 1.5, lineStyle: 2, title: 'TP' }));
+      if (p.sl_price > 0) priceLines.push(candleSeries.createPriceLine({ price: p.sl_price, color: '#ef4444', lineWidth: 1.5, lineStyle: 2, title: 'SL' }));
     } else {
       posEl.style.display = 'none';
     }
@@ -538,6 +605,7 @@ async function refresh() {
     }
 
     const markers = [];
+    const nextTicks = [];
     const minT = candles.length ? candles[0].time : 0;
     const maxT = candles.length ? candles[candles.length - 1].time : 0;
 
@@ -545,6 +613,8 @@ async function refresh() {
       const p = data.active_pos;
       const t = Math.max(minT, Math.floor(p.opened_at / tfSecs) * tfSecs);
       const isLong = p.side === 'LONG';
+      // Small blue horizontal line over the active entry candle
+      nextTicks.push({ time: t, price: p.entry_price, color: '#3b82f6' });
       markers.push({
         time: t, position: isLong ? 'belowBar' : 'aboveBar',
         color: isLong ? '#26a69a' : '#ef5350',
@@ -560,6 +630,8 @@ async function refresh() {
       const isLong = tr.side === 'LONG';
       const isWin = tr.net_pnl_usd > 0;
       if (et >= minT) {
+        // Small blue horizontal line over the past entry candle
+        nextTicks.push({ time: et, price: tr.entry_price, color: '#3b82f6' });
         markers.push({
           time: et, position: isLong ? 'belowBar' : 'aboveBar',
           color: isLong ? '#26a69a' : '#ef5350',
@@ -567,8 +639,11 @@ async function refresh() {
           text: isLong ? 'LONG' : 'SHORT',
         });
       }
+      const exitT = Math.max(minT, ct);
+      // Small green line for TP/Win exit, small red line for SL/Loss exit
+      nextTicks.push({ time: exitT, price: tr.exit_price, color: isWin ? '#22c55e' : '#ef4444' });
       markers.push({
-        time: Math.max(minT, ct), position: isLong ? 'aboveBar' : 'belowBar',
+        time: exitT, position: isLong ? 'aboveBar' : 'belowBar',
         color: isWin ? '#26a69a' : '#ef5350',
         shape: 'circle',
         text: `${isWin ? 'WIN' : 'LOSS'} ${tr.move_bps >= 0 ? '+' : ''}${tr.move_bps.toFixed(1)}b`,
@@ -591,6 +666,8 @@ async function refresh() {
 
     markers.sort((a, b) => a.time - b.time);
     candleSeries.setMarkers(markers);
+    candleTicks = nextTicks;
+    drawOverlay();
   } catch (e) {}
 }
 
