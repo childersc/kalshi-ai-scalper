@@ -1433,12 +1433,18 @@ impl ScalperApp {
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("🌐 Open TradingView").clicked() {
-                            let url = kalshi::tradingview_url_for_perp(
-                                &snap.config.active_ticker,
-                                snap.active_market.as_ref(),
-                            );
-                            let _ = open::that(url);
+                        let tv_btn = egui::Button::new(
+                            RichText::new("📺 Live TradingView (Bot Setups)")
+                                .strong()
+                                .color(Color32::WHITE),
+                        )
+                        .fill(Color32::from_rgb(41, 98, 255));
+                        if ui
+                            .add(tv_btn)
+                            .on_hover_text("Opens a real TradingView Lightweight Charts window synced live with your bot's candles, setups, TP/SL zones, and trades")
+                            .clicked()
+                        {
+                            crate::tv_server::open_tv_window();
                         }
                         if ui
                             .selectable_label(self.chart_tab == ChartTab::EquityCurve, "Equity Curve")
@@ -1447,7 +1453,7 @@ impl ScalperApp {
                             self.chart_tab = ChartTab::EquityCurve;
                         }
                         if ui
-                            .selectable_label(self.chart_tab == ChartTab::LivePrice, "🕯 TradingView Chart + Setups")
+                            .selectable_label(self.chart_tab == ChartTab::LivePrice, "🕯 Live Chart")
                             .clicked()
                         {
                             self.chart_tab = ChartTab::LivePrice;

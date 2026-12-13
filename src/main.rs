@@ -6,6 +6,7 @@ mod kalshi;
 mod ledger;
 mod ollama;
 mod strategy;
+mod tv_server;
 mod ui;
 mod updater;
 mod voice;
@@ -45,6 +46,7 @@ fn main() -> eframe::Result<()> {
     let voice = voice::VoiceEngine::spawn(rt.handle(), &data_dir);
     let eng = Engine::new(cfg_store, ledger, Some(voice));
     eng.spawn_background_tasks(rt.handle());
+    rt.spawn(tv_server::start(eng.clone()));
 
     let native_options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
