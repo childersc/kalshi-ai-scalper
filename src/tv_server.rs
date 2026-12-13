@@ -185,7 +185,7 @@ async fn build_payload(
         .map(|m| (m.title.clone(), m.leverage_estimate))
         .unwrap_or_else(|| (ticker.clone(), 1.0));
 
-    let hist_candles = fetch_historical_candles(http, cache, &short_symbol).await;
+    let mut hist_candles = fetch_historical_candles(http, cache, &short_symbol).await;
 
     let ticks: Vec<ChartTickDto> = snap
         .price_history
@@ -196,6 +196,29 @@ async fn build_payload(
             p: t.mid,
         })
         .collect();
+
+    // Auto-scale historical spot candles to match Kalshi's exact perp contract price scale
+    // (e.g. Kalshi ETH/BTC contracts may be 1/1000th of spot: $1.4775 vs $1477.50).
+    let live_ref = ticks
+        .last()
+        .map(|t| t.p)
+        .or_else(|| snap.active_market.as_ref().map(|m| m.bid_f64()))
+        .unwrap_or(0.0);
+    if live_ref > 0.0 {
+        if let Some(last_h) = hist_candles.last() {
+            if last_h.close > 0.0 {
+                let ratio = live_ref / last_h.close;
+                if (ratio - 1.0).abs() > 0.02 {
+                    for c in &mut hist_candles {
+                        c.open *= ratio;
+                        c.high *= ratio;
+                        c.low *= ratio;
+                        c.close *= ratio;
+                    }
+                }
+            }
+        }
+    }
 
     let active_pos = snap
         .open_positions
