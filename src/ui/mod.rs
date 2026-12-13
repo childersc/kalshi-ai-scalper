@@ -24,6 +24,29 @@ const CYAN: Color32 = Color32::from_rgb(56, 189, 248);
 const AMBER: Color32 = Color32::from_rgb(245, 158, 11);
 const PURPLE: Color32 = Color32::from_rgb(168, 85, 247);
 
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
+pub struct WindowState {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub maximized: bool,
+    pub minimized: bool,
+}
+
+pub fn load_window_state(data_dir: &std::path::Path) -> Option<WindowState> {
+    let path = data_dir.join("window_state.json");
+    let raw = fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn save_window_state(data_dir: &std::path::Path, ws: &WindowState) {
+    let path = data_dir.join("window_state.json");
+    if let Ok(json) = serde_json::to_string_pretty(ws) {
+        let _ = fs::write(path, json);
+    }
+}
+
 #[derive(PartialEq, Eq, Clone, Copy)]
 enum ChartTab {
     LivePrice,
@@ -51,6 +74,10 @@ pub struct ScalperApp {
     tv_chart: tv_chart::TvChartState,
     bottom_tab: BottomTab,
 
+    // Window state persistence
+    last_window_state: Option<WindowState>,
+    last_window_save: std::time::Instant,
+
     // Modals
     show_settings: bool,
     show_pem_editor: bool,
@@ -76,6 +103,7 @@ impl ScalperApp {
     ) -> Self {
         apply_terminal_theme(&cc.egui_ctx);
         let cfg = engine.cfg_store.get();
+        let saved_ws = load_window_state(&data_dir);
         Self {
             engine,
             rt,
@@ -86,6 +114,8 @@ impl ScalperApp {
             chart_tab: ChartTab::LivePrice,
             tv_chart: tv_chart::TvChartState::default(),
             bottom_tab: BottomTab::ClosedTrades,
+            last_window_state: saved_ws,
+            last_window_save: std::time::Instant::now(),
             show_settings: false,
             show_pem_editor: false,
             settings_draft: cfg,
@@ -101,10 +131,65 @@ impl ScalperApp {
             json_patch_status: (String::new(), false),
         }
     }
+
+    fn persist_window_state_if_changed(&mut self, ctx: &egui::Context) {
+        if self.last_window_save.elapsed() < std::time::Duration::from_secs(1) {
+            return;
+        }
+        let vp = ctx.input(|i| i.viewport().clone());
+        let maximized = vp.maximized.unwrap_or(false);
+        let minimized = vp.minimized.unwrap_or(false);
+
+        let prev = self.last_window_state.clone();
+        let (x, y) = if !minimized && !maximized {
+            if let Some(outer) = vp.outer_rect {
+                (outer.min.x, outer.min.y)
+            } else if let Some(ref p) = prev {
+                (p.x, p.y)
+            } else {
+                (100.0, 100.0)
+            }
+        } else if let Some(ref p) = prev {
+            (p.x, p.y)
+        } else {
+            (100.0, 100.0)
+        };
+
+        let (width, height) = if !minimized && !maximized {
+            if let Some(inner) = vp.inner_rect {
+                (inner.width(), inner.height())
+            } else if let Some(ref p) = prev {
+                (p.width, p.height)
+            } else {
+                (1440.0, 880.0)
+            }
+        } else if let Some(ref p) = prev {
+            (p.width, p.height)
+        } else {
+            (1440.0, 880.0)
+        };
+
+        let cur = WindowState {
+            x: x.round(),
+            y: y.round(),
+            width: width.round(),
+            height: height.round(),
+            maximized,
+            minimized,
+        };
+
+        if self.last_window_state.as_ref() != Some(&cur) {
+            save_window_state(&self.data_dir, &cur);
+            self.last_window_state = Some(cur);
+            self.last_window_save = std::time::Instant::now();
+        }
+    }
 }
 
 impl eframe::App for ScalperApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.persist_window_state_if_changed(ctx);
+
         // Smooth live refresh (100ms when open position/countdown or running, 250ms idle feed)
         let snap = self.engine.snapshot();
         let repaint_ms = if snap.running || !snap.open_positions.is_empty() {
@@ -860,27 +945,56 @@ impl ScalperApp {
             });
     }
 
-    fn render_position_card(&self, ui: &mut egui::Ui, snap: &AppSnapshot, pos: &OpenPosition) {
+    fn render_position_card(&mut self, ui: &mut egui::Ui, snap: &AppSnapshot, pos: &OpenPosition) {
         let side_col = if pos.side == "LONG" { GREEN } else { RED };
         let pnl_col = if pos.unrealized_pnl_usd >= 0.0 { GREEN } else { RED };
         let max_sec = snap.config.max_hold_seconds.max(5) as f64;
         let elapsed = (Utc::now() - pos.opened_at).num_milliseconds().max(0) as f64 / 1000.0;
         let rem = (max_sec - elapsed).max(0.0);
         let frac = (rem / max_sec).clamp(0.0, 1.0) as f32;
+        let is_selected = pos.ticker.eq_ignore_ascii_case(&snap.config.active_ticker);
+
+        let sl_bps = snap.config.stop_loss_bps.max(1.0);
+        let tp_bps = snap.config.take_profit_bps.max(1.0);
+        let is_long = pos.side.eq_ignore_ascii_case("LONG");
+        let sl_price = if is_long {
+            pos.entry_price * (1.0 - sl_bps / 10_000.0)
+        } else {
+            pos.entry_price * (1.0 + sl_bps / 10_000.0)
+        };
+        let tp_price = if is_long {
+            pos.entry_price * (1.0 + tp_bps / 10_000.0)
+        } else {
+            pos.entry_price * (1.0 - tp_bps / 10_000.0)
+        };
+        let slider_frac = ((pos.unrealized_bps + sl_bps) / (sl_bps + tp_bps)).clamp(0.0, 1.0) as f32;
+
+        let mut select_clicked = false;
 
         egui::Frame::new()
-            .fill(BG_CARD)
+            .fill(if is_selected { Color32::from_rgb(24, 38, 58) } else { BG_CARD })
             .corner_radius(CornerRadius::same(6))
-            .stroke(Stroke::new(1.0_f32, side_col))
+            .stroke(Stroke::new(if is_selected { 1.8_f32 } else { 1.0_f32 }, if is_selected { CYAN } else { side_col }))
             .inner_margin(egui::Margin::same(7))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(format!("{} {} {:.2}", pos.ticker, pos.side, pos.qty))
-                            .strong()
-                            .monospace()
-                            .color(side_col),
-                    );
+                    icons::draw_instrument_icon(ui, &pos.ticker, 16.0);
+                    let short_tkr = icons::short_symbol(&pos.ticker);
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(format!("{} {} {:.2}", short_tkr, pos.side, pos.qty))
+                                    .strong()
+                                    .monospace()
+                                    .color(side_col),
+                            )
+                            .frame(false),
+                        )
+                        .on_hover_text("Click to open live chart for this position")
+                        .clicked()
+                    {
+                        select_clicked = true;
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.small_button("Close").clicked() {
                             let eng = self.engine.clone();
@@ -891,18 +1005,90 @@ impl ScalperApp {
                                 }
                             });
                         }
-                        if !pos.ticker.eq_ignore_ascii_case(&snap.config.active_ticker)
-                            && ui.small_button("Chart").clicked()
-                        {
-                            let eng = self.engine.clone();
-                            let tkr = pos.ticker.clone();
-                            self.rt.spawn(async move {
-                                let _ = eng.select_instrument(&tkr).await;
-                            });
-                        }
                     });
                 });
 
+                // --- OPEN POSITION MINI GRADIENT SLIDER (SL -> Entry -> TP) ---
+                ui.add_space(3.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Open Position").small().color(TEXT_MUTED));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!("${:+.4} ({:+.1}b)", pos.unrealized_pnl_usd, pos.unrealized_bps))
+                                .small()
+                                .strong()
+                                .monospace()
+                                .color(pnl_col),
+                        );
+                    });
+                });
+
+                let bar_w = ui.available_width().max(80.0);
+                let (slider_rect, slider_resp) =
+                    ui.allocate_exact_size(Vec2::new(bar_w, 16.0), egui::Sense::click());
+                if slider_resp.clicked() {
+                    select_clicked = true;
+                }
+                let painter = ui.painter();
+                let track_h = 5.0;
+                let cy = slider_rect.center().y;
+                let track_rect = egui::Rect::from_min_max(
+                    egui::pos2(slider_rect.min.x, cy - track_h * 0.5),
+                    egui::pos2(slider_rect.max.x, cy + track_h * 0.5),
+                );
+
+                // Smooth red -> dark neutral -> green horizontal gradient bar
+                let segs = 24;
+                let seg_w = track_rect.width() / segs as f32;
+                for i in 0..segs {
+                    let t = (i as f32 + 0.5) / segs as f32;
+                    let col = if t < 0.5 {
+                        let k = t * 2.0;
+                        Color32::from_rgb(
+                            (239.0 * (1.0 - k) + 58.0 * k) as u8,
+                            (68.0 * (1.0 - k) + 46.0 * k) as u8,
+                            (68.0 * (1.0 - k) + 48.0 * k) as u8,
+                        )
+                    } else {
+                        let k = (t - 0.5) * 2.0;
+                        Color32::from_rgb(
+                            (58.0 * (1.0 - k) + 34.0 * k) as u8,
+                            (46.0 * (1.0 - k) + 197.0 * k) as u8,
+                            (48.0 * (1.0 - k) + 94.0 * k) as u8,
+                        )
+                    };
+                    let r = egui::Rect::from_min_max(
+                        egui::pos2(track_rect.min.x + i as f32 * seg_w, track_rect.min.y),
+                        egui::pos2(track_rect.min.x + (i + 1) as f32 * seg_w + 0.5, track_rect.max.y),
+                    );
+                    painter.rect_filled(r, CornerRadius::same(2), col);
+                }
+
+                // Crisp vertical white needle indicator at current position
+                let needle_x = track_rect.min.x + track_rect.width() * slider_frac;
+                painter.rect_filled(
+                    egui::Rect::from_center_size(egui::pos2(needle_x, cy), Vec2::new(2.5, 13.0)),
+                    CornerRadius::same(1),
+                    Color32::WHITE,
+                );
+
+                // Bottom labels: Max Loss | Entry | Target
+                ui.columns(3, |cols| {
+                    cols[0].vertical(|ui| {
+                        ui.label(RichText::new("Max Loss").size(10.0).strong().color(RED));
+                        ui.label(RichText::new(format!("${:.4}", sl_price)).size(10.0).monospace().color(TEXT_MUTED));
+                    });
+                    cols[1].vertical_centered(|ui| {
+                        ui.label(RichText::new("Entry").size(10.0).color(TEXT_MUTED));
+                        ui.label(RichText::new(format!("${:.4}", pos.entry_price)).size(10.0).monospace().color(TEXT_PRI));
+                    });
+                    cols[2].with_layout(egui::Layout::top_down(egui::Align::RIGHT), |ui| {
+                        ui.label(RichText::new("Target").size(10.0).strong().color(GREEN));
+                        ui.label(RichText::new(format!("${:.4}", tp_price)).size(10.0).monospace().color(TEXT_MUTED));
+                    });
+                });
+
+                ui.add_space(3.0);
                 // Live Countdown Progress Bar
                 let timer_txt = if rem <= 0.0 {
                     if snap.running { "CLOSING NOW".into() } else { "TIME UP (PAUSED)".into() }
@@ -916,29 +1102,10 @@ impl ScalperApp {
                         .text(RichText::new(format!("⏱ {} ({:.0}s/{:.0}s)", timer_txt, elapsed, max_sec)).small().monospace()),
                 );
 
-                ui.add_space(3.0);
                 ui.label(
                     RichText::new(format!(
-                        "Entry ${:.4} → Mark ${:.4}",
-                        pos.entry_price, pos.current_mark_price
-                    ))
-                    .small()
-                    .monospace()
-                    .color(TEXT_PRI),
-                );
-                ui.label(
-                    RichText::new(format!(
-                        "Unreal: ${:+.4} ({:+.1} bps) • Peak {:+.1} bps",
-                        pos.unrealized_pnl_usd, pos.unrealized_bps, pos.best_favorable_bps
-                    ))
-                    .small()
-                    .monospace()
-                    .color(pnl_col),
-                );
-                ui.label(
-                    RichText::new(format!(
-                        "Margin: ${:.2} ({:.1}x) | TP +{:.0} / SL -{:.0} bps",
-                        pos.margin_used_usd, pos.leverage, snap.config.take_profit_bps, snap.config.stop_loss_bps
+                        "Peak {:+.1}b • Margin ${:.2} ({:.1}x)",
+                        pos.best_favorable_bps, pos.margin_used_usd, pos.leverage
                     ))
                     .small()
                     .monospace()
@@ -947,7 +1114,7 @@ impl ScalperApp {
                 if let Some(tp) = snap.tp_orders.iter().find(|t| t.ticker.eq_ignore_ascii_case(&pos.ticker)) {
                     ui.label(
                         RichText::new(format!(
-                            "📌 Resting Maker TP: ${:.4} (2 bps exit fee)",
+                            "📌 Resting Maker TP: ${:.4}",
                             tp.price
                         ))
                         .small()
@@ -956,6 +1123,15 @@ impl ScalperApp {
                     );
                 }
             });
+
+        if select_clicked {
+            self.chart_tab = ChartTab::LivePrice;
+            let eng = self.engine.clone();
+            let tkr = pos.ticker.clone();
+            self.rt.spawn(async move {
+                let _ = eng.select_instrument(&tkr).await;
+            });
+        }
     }
 
     fn render_right_panel(&mut self, ctx: &egui::Context, snap: &AppSnapshot) {

@@ -261,12 +261,47 @@ pub fn render_tv_chart(
         .find(|o| o.ticker.eq_ignore_ascii_case(&snap.config.active_ticker));
 
     let plot_h = (chart_h - 26.0).max(175.0);
-    Plot::new("tv_native_candlestick_plot")
+
+    // Compute natural Y-axis bounds with breathing room so the chart is never overly zoomed in
+    let (mut min_y, mut max_y) = (f64::INFINITY, f64::NEG_INFINITY);
+    for c in &candles {
+        if c.low < min_y {
+            min_y = c.low;
+        }
+        if c.high > max_y {
+            max_y = c.high;
+        }
+    }
+    if let Some(pos) = active_pos {
+        if pos.entry_price > 0.0 {
+            min_y = min_y.min(pos.entry_price);
+            max_y = max_y.max(pos.entry_price);
+        }
+    }
+    let has_y = min_y.is_finite() && max_y.is_finite() && max_y > 0.0;
+    let y_pad = if has_y {
+        let mid_y = (min_y + max_y) * 0.5;
+        ((max_y - min_y) * 0.30).max(mid_y * 0.0012)
+    } else {
+        0.0
+    };
+
+    // Always show at least ~45 candle slots wide so candles stay slender and readable
+    let x_min = (t_last - tf_secs * 35.0).min(0.0);
+    let x_max = (t_last + tf_secs * 10.0).max(tf_secs * 45.0);
+
+    let mut plot = Plot::new("tv_native_candlestick_plot")
         .height(plot_h)
         .legend(Legend::default())
         .x_axis_label(format!("Time ({} candles)", state.timeframe.label()))
         .y_axis_label("Price ($)")
-        .show(ui, |plot_ui| {
+        .include_x(x_min)
+        .include_x(x_max);
+    if has_y {
+        plot = plot.include_y(min_y - y_pad).include_y(max_y + y_pad);
+    }
+
+    plot.show(ui, |plot_ui| {
             // 1. CANDLESTICKS OR LINE MODE
             if state.candlestick_mode && !candles.is_empty() {
                 let half_w = tf_secs * 0.36;

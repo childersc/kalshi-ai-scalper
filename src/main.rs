@@ -48,14 +48,28 @@ fn main() -> eframe::Result<()> {
     eng.spawn_background_tasks(rt.handle());
     rt.spawn(tv_server::start(eng.clone()));
 
+    let mut viewport = eframe::egui::ViewportBuilder::default()
+        .with_title(format!(
+            "Kalshi Perps AI Scalper v{} — Native Desktop Terminal",
+            APP_VERSION
+        ))
+        .with_inner_size([1440.0, 880.0])
+        .with_min_inner_size([1120.0, 680.0]);
+
+    if let Some(ws) = ui::load_window_state(&data_dir) {
+        if ws.width >= 800.0 && ws.height >= 500.0 {
+            viewport = viewport.with_inner_size([ws.width, ws.height]);
+        }
+        if ws.x.is_finite() && ws.y.is_finite() {
+            viewport = viewport.with_position([ws.x, ws.y]);
+        }
+        if ws.maximized {
+            viewport = viewport.with_maximized(true);
+        }
+    }
+
     let native_options = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default()
-            .with_title(format!(
-                "Kalshi Perps AI Scalper v{} — Native Desktop Terminal",
-                APP_VERSION
-            ))
-            .with_inner_size([1440.0, 880.0])
-            .with_min_inner_size([1120.0, 680.0]),
+        viewport,
         ..Default::default()
     };
 
