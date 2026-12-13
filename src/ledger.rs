@@ -72,6 +72,8 @@ pub struct ClosedTrade {
     pub exit_reason: String,
     #[serde(default)]
     pub exit_style: String, // MAKER, TAKER, SYNC
+    #[serde(default)]
+    pub peak_bps: f64, // Maximum Favorable Excursion (MFE) reached while trade was open
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -101,6 +103,8 @@ pub struct PerformanceStats {
     pub avg_loss_usd: f64,
     pub avg_win_pct: f64,
     pub avg_loss_pct: f64,
+    pub avg_peak_bps: f64,
+    pub avg_loser_peak_bps: f64,
     pub profit_factor: f64,
     pub expectancy_usd: f64,
     pub max_drawdown_usd: f64,
@@ -346,6 +350,7 @@ impl Ledger {
                 entry_reason: pos.trigger_reason.clone(),
                 exit_reason: rec.trigger_reason.clone(),
                 exit_style: rec.style.clone(),
+                peak_bps: pos.best_favorable_bps.max(move_bps).max(0.0),
             };
 
             d.closed_trades.insert(0, closed.clone());
@@ -632,6 +637,22 @@ impl Ledger {
         } else {
             0.0
         };
+        let mut sum_peak_bps = 0.0;
+        let mut peak_count = 0usize;
+        let mut sum_loser_peak_bps = 0.0;
+        let mut loser_peak_count = 0usize;
+        for t in &trades {
+            let pk = if t.peak_bps > 0.0 { t.peak_bps } else { t.move_bps.max(0.0) };
+            sum_peak_bps += pk;
+            peak_count += 1;
+            if t.result == "LOSS" {
+                sum_loser_peak_bps += pk;
+                loser_peak_count += 1;
+            }
+        }
+        let avg_peak_bps = if peak_count > 0 { sum_peak_bps / peak_count as f64 } else { 0.0 };
+        let avg_loser_peak_bps = if loser_peak_count > 0 { sum_loser_peak_bps / loser_peak_count as f64 } else { 0.0 };
+
         let avg_win = if wins > 0 { gross_wins / wins as f64 } else { 0.0 };
         let avg_loss = if losses > 0 { gross_losses / losses as f64 } else { 0.0 };
         let avg_win_pct = if wins > 0 { sum_win_pct / wins as f64 } else { 0.0 };
@@ -674,6 +695,8 @@ impl Ledger {
             avg_loss_usd: avg_loss,
             avg_win_pct,
             avg_loss_pct,
+            avg_peak_bps,
+            avg_loser_peak_bps,
             profit_factor: pf,
             expectancy_usd: expectancy,
             max_drawdown_usd: round6(max_dd),

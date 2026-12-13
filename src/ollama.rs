@@ -279,9 +279,9 @@ impl Client {
     pub async fn suggest_tuning_patch(&self, model: &str, report: &str) -> Result<AutoTuneSuggestion> {
         let url = format!("{}/api/chat", self.base_url);
         let sys = "You are a quantitative scalping optimizer for Kalshi Perpetuals. \
-            Analyze the user's recent closed trades, fees, exit reasons, and volatility, then output ONLY a single raw JSON object with improved tuning parameters and a short `reason` string. \
+            Analyze the user's recent closed trades, fees, exit reasons, Avg Peak (MFE), Avg Loser Peak, and volatility, then output ONLY a single raw JSON object with improved tuning parameters and a short `reason` string. \
             Allowed numeric/bool keys: take_profit_bps (12..60), stop_loss_bps (14..50), trailing_stop_bps (0..25), max_hold_seconds (180..1800), signal_threshold (0.15..0.45), min_ai_confidence (0.50..0.80), cooldown_seconds (5..60), prefer_maker_orders (bool), reason (string). \
-            Rules: If most exits are Max-Hold Taker timeouts, lower take_profit_bps toward actual move size and keep prefer_maker_orders=true. If most exits are Stop-Loss noise hits, widen stop_loss_bps. If volatility is <1.5bps, raise signal_threshold. Output ONLY valid JSON, no markdown.";
+            Rules: Use Avg Peak (MFE) and Avg Loser Peak to calibrate take_profit_bps — if losing trades are peaking at +10..+25 bps before reversing, lower take_profit_bps to ~85% of Avg Peak (minimum 12 bps) so they bank Maker TP wins before reversing! If most exits are Max-Hold Taker timeouts, lower take_profit_bps and keep prefer_maker_orders=true. If most exits are Stop-Loss noise hits, widen stop_loss_bps. If volatility is <1.5bps, raise signal_threshold. Output ONLY valid JSON, no markdown.";
 
         let mut body = serde_json::json!({
             "model": model,

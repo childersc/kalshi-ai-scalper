@@ -410,10 +410,10 @@ impl ScalperApp {
                     );
                     kpi_card(
                         &mut cols[4],
-                        "PROFIT FACTOR",
+                        "PROFIT FACTOR / MFE",
                         &format!("{:.2}", st.profit_factor),
                         CYAN,
-                        &format!("Expectancy: ${:+.4}", st.expectancy_usd),
+                        &format!("Avg Peak: +{:.1}b (L: +{:.1}b)", st.avg_peak_bps, st.avg_loser_peak_bps),
                     );
                     kpi_card(
                         &mut cols[5],
@@ -1683,7 +1683,7 @@ impl ScalperApp {
                                             .striped(true)
                                             .spacing([12.0, 4.0])
                                             .show(ui, |ui| {
-                                                for h in ["Date/Time", "Result", "Perp", "Side", "Exit Type", "Qty", "Entry → Exit", "Move", "Hold", "Fees", "Net P&L", "Exit Reason"] {
+                                                for h in ["Date/Time", "Result", "Perp", "Side", "Exit Type", "Qty", "Entry → Exit", "Move", "Peak", "Hold", "Fees", "Net P&L", "Exit Reason"] {
                                                     ui.label(RichText::new(h).small().strong().color(TEXT_MUTED));
                                                 }
                                                 ui.end_row();
@@ -1710,6 +1710,7 @@ impl ScalperApp {
                                                     } else {
                                                         AMBER
                                                     };
+                                                    let pk = if t.peak_bps > 0.0 { t.peak_bps } else { t.move_bps.max(0.0) };
                                                     ui.label(RichText::new(local_ts).small().monospace().color(TEXT_MUTED));
                                                     ui.label(RichText::new(&t.result).small().strong().monospace().color(rc));
                                                     ui.label(RichText::new(&t.ticker).small().monospace());
@@ -1718,6 +1719,7 @@ impl ScalperApp {
                                                     ui.label(RichText::new(format!("{:.2}", t.qty)).small().monospace());
                                                     ui.label(RichText::new(format!("${:.4} → ${:.4}", t.entry_price, t.exit_price)).small().monospace());
                                                     ui.label(RichText::new(format!("{:+.1}bps", t.move_bps)).small().monospace().color(if t.move_bps >= 0.0 { GREEN } else { RED }));
+                                                    ui.label(RichText::new(format!("+{:.1}bps", pk)).small().monospace().color(CYAN));
                                                     ui.label(RichText::new(format!("{:.0}s", t.hold_seconds)).small().monospace());
                                                     ui.label(RichText::new(format!("${:.4}", t.total_fees_usd)).small().monospace().color(TEXT_MUTED));
                                                     ui.label(RichText::new(format!("${:+.4}", t.net_pnl_usd)).small().strong().monospace().color(rc));

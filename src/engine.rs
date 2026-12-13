@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-pub const APP_VERSION: &str = "3.8.0";
+pub const APP_VERSION: &str = "3.8.1";
 
 #[derive(Debug, Clone)]
 pub struct LogEntry {
@@ -370,14 +370,29 @@ impl Engine {
         let tps = recent.iter().filter(|t| t.exit_reason.contains("Take-profit") || t.exit_reason.contains("Maker TP")).count();
         let maker_exits = recent.iter().filter(|t| t.exit_style.eq_ignore_ascii_case("MAKER")).count();
         let avg_abs_move = recent.iter().map(|t| t.move_bps.abs()).sum::<f64>() / recent.len() as f64;
+        let avg_peak_bps = recent
+            .iter()
+            .map(|t| if t.peak_bps > 0.0 { t.peak_bps } else { t.move_bps.max(0.0) })
+            .sum::<f64>()
+            / recent.len() as f64;
+        let loser_peaks: Vec<f64> = recent
+            .iter()
+            .filter(|t| t.result == "LOSS")
+            .map(|t| if t.peak_bps > 0.0 { t.peak_bps } else { t.move_bps.max(0.0) })
+            .collect();
+        let avg_loser_peak = if !loser_peaks.is_empty() {
+            loser_peaks.iter().sum::<f64>() / loser_peaks.len() as f64
+        } else {
+            0.0
+        };
         let total_fees: f64 = recent.iter().map(|t| t.total_fees_usd).sum();
         let total_net: f64 = recent.iter().map(|t| t.net_pnl_usd).sum();
 
         let report = format!(
-            "RECENT {} TRADES: {}W-{}L | Net ${:+.4} | Fees ${:.4} | Avg |move| {:.1}bps | Exits: {} TP, {} SL, {} Max-Hold timeouts | Maker exits: {}/{}\n\
+            "RECENT {} TRADES: {}W-{}L | Net ${:+.4} | Fees ${:.4} | Avg |move| {:.1}bps | Avg Peak (MFE) +{:.1}bps | Avg Loser Peak +{:.1}bps | Exits: {} TP, {} SL, {} Max-Hold timeouts | Maker exits: {}/{}\n\
              CURRENT MARKET: {} | Vol {:.1}bps | MacroTrend {} ({:+.1}bps)\n\
              CURRENT CONFIG: take_profit_bps={}, stop_loss_bps={}, trailing_stop_bps={}, max_hold_seconds={}, signal_threshold={}, min_ai_confidence={}, cooldown_seconds={}, prefer_maker_orders={}",
-            recent.len(), wins, losses, total_net, total_fees, avg_abs_move, tps, stop_losses, timeouts, maker_exits, recent.len(),
+            recent.len(), wins, losses, total_net, total_fees, avg_abs_move, avg_peak_bps, avg_loser_peak, tps, stop_losses, timeouts, maker_exits, recent.len(),
             cfg.active_ticker, snap_now.volatility_bps, snap_now.macro_trend, snap_now.macro_trend_bps,
             cfg.take_profit_bps, cfg.stop_loss_bps, cfg.trailing_stop_bps, cfg.max_hold_seconds,
             cfg.signal_threshold, cfg.min_ai_confidence, cfg.cooldown_seconds, cfg.prefer_maker_orders
