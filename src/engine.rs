@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-pub const APP_VERSION: &str = "4.3.4";
+pub const APP_VERSION: &str = "4.3.5";
 
 #[derive(Debug, Clone)]
 pub struct LogEntry {
@@ -133,6 +133,7 @@ struct EngineInner {
     recent_trades: Vec<PerpTrade>,
     tracker: MicrostructureTracker,
     bg_trackers: HashMap<String, MicrostructureTracker>,
+    htf_ranges: HashMap<String, (f64, f64)>,
     bg_scan_idx: usize,
     last_snap: MicrostructureSnapshot,
     last_quant: QuantSignal,
@@ -201,6 +202,7 @@ impl Engine {
             recent_trades: Vec::new(),
             tracker: MicrostructureTracker::new(600),
             bg_trackers: HashMap::new(),
+            htf_ranges: HashMap::new(),
             bg_scan_idx: 0,
             last_snap: MicrostructureSnapshot::default(),
             last_quant: QuantSignal::default(),
@@ -248,7 +250,13 @@ impl Engine {
 
     pub fn update_htf_range(&self, ticker: &str, high: f64, low: f64) {
         if high > low && low > 0.0 {
-            self.inner.write().unwrap().tracker.set_htf_range(ticker, high, low);
+            let key = ticker.to_uppercase();
+            let mut g = self.inner.write().unwrap();
+            g.htf_ranges.insert(key.clone(), (high, low));
+            g.tracker.set_htf_range(ticker, high, low);
+            if let Some(bg) = g.bg_trackers.get_mut(&key) {
+                bg.set_htf_range(ticker, high, low);
+            }
         }
     }
 
@@ -1676,17 +1684,44 @@ impl Engine {
         ai_reason: &str,
         trigger_reason: &str,
     ) -> Result<()> {
-        // Hard Range Guard for all automated entries (blocks mid-range & wrong-edge entries across Quant, Hybrid, and AI modes)
+        // Hard Range Guard for all automated entries (blocks mid-range & wrong-edge entries across Quant, Hybrid, AI, AND Multi-Scanner!)
         if qty_override == 0.0 {
-            let snap_opt = {
+            let tkr_key = mkt.ticker.to_uppercase();
+            let (htf_opt, snap_opt) = {
                 let g = self.inner.read().unwrap();
-                if g.last_snap.ticker.eq_ignore_ascii_case(&mkt.ticker) {
+                let htf = g.htf_ranges.get(&tkr_key).copied();
+                let s = if g.last_snap.ticker.eq_ignore_ascii_case(&mkt.ticker) {
                     Some(g.last_snap.clone())
                 } else {
                     None
-                }
+                };
+                (htf, s)
             };
-            if let Some(s) = snap_opt {
+            if let Some((rh, rl)) = htf_opt {
+                let span = (rh - rl).max(0.0);
+                let width_bps = if target_price > 0.0 { (span / target_price) * 10_000.0 } else { 0.0 };
+                if span > 1e-12 && width_bps >= 3.0 {
+                    let pos_pct = ((target_price - rl) / span * 100.0).clamp(0.0, 100.0);
+                    if pos_pct > 22.0 && pos_pct < 78.0 {
+                        return Err(anyhow!(
+                            "45m Range Guard: {} is mid-range at {:.0}% (${:.4}-${:.4}) — blocked {}",
+                            mkt.ticker, pos_pct, rl, rh, side
+                        ));
+                    }
+                    if side == "LONG" && pos_pct >= 78.0 {
+                        return Err(anyhow!(
+                            "45m Range Guard: blocked LONG at 45m Range Top ({:.0}%) on {}",
+                            pos_pct, mkt.ticker
+                        ));
+                    }
+                    if side == "SHORT" && pos_pct <= 22.0 {
+                        return Err(anyhow!(
+                            "45m Range Guard: blocked SHORT at 45m Range Bottom ({:.0}%) on {}",
+                            pos_pct, mkt.ticker
+                        ));
+                    }
+                }
+            } else if let Some(s) = snap_opt {
                 if s.is_ranging {
                     if s.range_pos_pct > 22.0 && s.range_pos_pct < 78.0 {
                         return Err(anyhow!(
@@ -2596,10 +2631,15 @@ impl Engine {
         self.reconcile_pending_orders(&cfg, &ob, maker_bps).await;
         let snap = {
             let mut g = self.inner.write().unwrap();
+            let tkr_key = ticker.to_uppercase();
+            let htf_opt = g.htf_ranges.get(&tkr_key).copied();
             let tr = g
                 .bg_trackers
-                .entry(ticker.to_uppercase())
+                .entry(tkr_key)
                 .or_insert_with(|| MicrostructureTracker::new(300));
+            if let Some((rh, rl)) = htf_opt {
+                tr.set_htf_range(&ticker, rh, rl);
+            }
             tr.update(&mkt, &ob, &trades, maker_bps, taker_bps)
         };
 
