@@ -1988,16 +1988,21 @@ impl ScalperApp {
                     .stroke(Stroke::new(1.0_f32, BORDER))
                     .inner_margin(egui::Margin::same(6))
                     .show(ui, |ui| {
-                        egui::ScrollArea::vertical()
+                        ui.set_min_width(ui.available_width());
+                        egui::ScrollArea::both()
                             .id_salt("bottom_ledger_scroll")
-                            .show(ui, |ui| match self.bottom_tab {
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                match self.bottom_tab {
                                 BottomTab::ClosedTrades => {
                                     if snap.recent_closed_trades.is_empty() {
                                         ui.label(RichText::new("No closed trades yet. Click Start Bot or run a quick paper scalp!").small().color(TEXT_MUTED));
                                     } else {
                                         egui::Grid::new("closed_trades_grid")
                                             .striped(true)
-                                            .spacing([12.0, 4.0])
+                                            .min_col_width(52.0)
+                                            .spacing([14.0, 4.0])
                                             .show(ui, |ui| {
                                                 for h in ["Date/Time", "Result", "Perp", "Side", "Exit Type", "Qty", "Entry → Exit", "Move", "Peak", "Hold", "Fees", "Net P&L", "Exit Reason"] {
                                                     ui.label(RichText::new(h).small().strong().color(TEXT_MUTED));
@@ -2114,6 +2119,7 @@ impl ScalperApp {
                                             .color(col),
                                         );
                                     }
+                                }
                                 }
                             });
                     });

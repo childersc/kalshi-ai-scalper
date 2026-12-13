@@ -206,8 +206,9 @@ async fn build_payload(
         })
         .collect();
 
-    // Auto-scale historical spot candles to match Kalshi's exact perp contract price scale
-    // (e.g. Kalshi ETH/BTC contracts may be 1/1000th of spot: $1.4775 vs $1477.50).
+    // Auto-scale historical spot candles to match Kalshi's exact perp contract multiplier
+    // using a CONSTANT power-of-10 factor (e.g. 0.001 for 1/1000th contracts) so historical
+    // candles and 45m RANGE TOP/BOT lines NEVER wobble when live ticks move!
     let live_ref = ticks
         .last()
         .map(|t| t.p)
@@ -216,7 +217,13 @@ async fn build_payload(
     if live_ref > 0.0 {
         if let Some(last_h) = hist_candles.last() {
             if last_h.close > 0.0 {
-                let ratio = live_ref / last_h.close;
+                let raw_ratio = live_ref / last_h.close;
+                let pow10 = 10.0_f64.powf(raw_ratio.log10().round());
+                let ratio = if (raw_ratio / pow10 - 1.0).abs() < 0.25 {
+                    pow10
+                } else {
+                    raw_ratio
+                };
                 if (ratio - 1.0).abs() > 0.02 {
                     for c in &mut hist_candles {
                         c.open *= ratio;
