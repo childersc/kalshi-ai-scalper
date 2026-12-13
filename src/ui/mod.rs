@@ -1,3 +1,6 @@
+mod icons;
+mod tv_chart;
+
 use crate::config::{Config, DirectionBias, SpeedPreset, StrategyMode, TradingMode};
 use crate::engine::{AppSnapshot, Engine, APP_VERSION};
 use crate::kalshi;
@@ -45,6 +48,7 @@ pub struct ScalperApp {
     asset_filter: String,
     manual_qty_text: String,
     chart_tab: ChartTab,
+    tv_chart: tv_chart::TvChartState,
     bottom_tab: BottomTab,
 
     // Modals
@@ -80,6 +84,7 @@ impl ScalperApp {
             asset_filter: String::new(),
             manual_qty_text: "0".into(),
             chart_tab: ChartTab::LivePrice,
+            tv_chart: tv_chart::TvChartState::default(),
             bottom_tab: BottomTab::ClosedTrades,
             show_settings: false,
             show_pem_editor: false,
@@ -517,9 +522,8 @@ impl ScalperApp {
                                 .inner_margin(egui::Margin::symmetric(6, 4))
                                 .show(&mut cols[idx], |ui| {
                                     ui.horizontal(|ui| {
-                                        let short_tkr = tkr
-                                            .trim_start_matches("KX")
-                                            .trim_end_matches("PERP");
+                                        icons::draw_instrument_icon(ui, tkr, 16.0);
+                                        let short_tkr = icons::short_symbol(tkr);
                                         if ui
                                             .add(
                                                 egui::Button::new(
@@ -700,17 +704,19 @@ impl ScalperApp {
                                         let _ = self.engine.cfg_store.update(|c| c.toggle_star(&t));
                                         self.engine.reload_clients();
                                     }
+                                    icons::draw_instrument_icon(ui, &m.ticker, 18.0);
+                                    let short_name = icons::short_symbol(&m.ticker);
                                     if ui
                                         .add(
                                             egui::Button::new(
-                                                RichText::new(&m.ticker)
+                                                RichText::new(short_name)
                                                     .strong()
-                                                    .monospace()
+                                                    .size(13.0)
                                                     .color(TEXT_PRI),
                                             )
                                             .frame(false),
                                         )
-                                        .on_hover_text("Click to open live chart")
+                                        .on_hover_text(format!("{} — Click to open live chart", m.ticker))
                                         .clicked()
                                     {
                                         let tkr = m.ticker.clone();
@@ -721,6 +727,7 @@ impl ScalperApp {
                                             }
                                         });
                                     }
+                                    icons::draw_leverage_pill(ui, m.leverage_estimate);
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                         ui.label(
                                             RichText::new(format!("${:.4}", m.bid_f64()))
@@ -1413,12 +1420,17 @@ impl ScalperApp {
 
                 // --- CHART HEADER ---
                 ui.horizontal(|ui| {
-                    let title = snap
-                        .active_market
-                        .as_ref()
-                        .map(|m| format!("{} — {} ({})", m.ticker, m.title, m.asset_class))
-                        .unwrap_or_else(|| snap.config.active_ticker.clone());
-                    ui.label(RichText::new(title).strong().size(14.0).color(TEXT_PRI));
+                    icons::draw_instrument_icon(ui, &snap.config.active_ticker, 22.0);
+                    let short_name = icons::short_symbol(&snap.config.active_ticker);
+                    ui.label(RichText::new(short_name).strong().size(16.0).color(TEXT_PRI));
+                    if let Some(m) = snap.active_market.as_ref() {
+                        icons::draw_leverage_pill(ui, m.leverage_estimate);
+                        ui.label(
+                            RichText::new(format!("{} ({})", m.title, m.asset_class))
+                                .small()
+                                .color(TEXT_MUTED),
+                        );
+                    }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.button("🌐 Open TradingView").clicked() {
@@ -1435,7 +1447,7 @@ impl ScalperApp {
                             self.chart_tab = ChartTab::EquityCurve;
                         }
                         if ui
-                            .selectable_label(self.chart_tab == ChartTab::LivePrice, "Live Price + Positions")
+                            .selectable_label(self.chart_tab == ChartTab::LivePrice, "🕯 TradingView Chart + Setups")
                             .clicked()
                         {
                             self.chart_tab = ChartTab::LivePrice;
@@ -1443,8 +1455,8 @@ impl ScalperApp {
                     });
                 });
 
-                // --- 60 FPS NATIVE GPU PLOT ---
-                let chart_h = (ui.available_height() * 0.50).max(200.0);
+                // --- 60 FPS NATIVE GPU TRADINGVIEW CHART ---
+                let chart_h = (ui.available_height() * 0.52).max(220.0);
                 let chart_stroke = match active_pos {
                     Some(p) => {
                         let exit_fee_bps = if snap.config.prefer_maker_orders {
@@ -1462,82 +1474,14 @@ impl ScalperApp {
                     None => Stroke::new(1.0_f32, BORDER),
                 };
                 egui::Frame::new()
-                    .fill(BG_PANEL)
+                    .fill(Color32::from_rgb(19, 23, 34)) // TradingView dark canvas
                     .corner_radius(CornerRadius::same(6))
                     .stroke(chart_stroke)
                     .inner_margin(egui::Margin::same(6))
                     .show(ui, |ui| {
                         match self.chart_tab {
                             ChartTab::LivePrice => {
-                                let t0 = snap
-                                    .price_history
-                                    .first()
-                                    .map(|p| p.ts_sec)
-                                    .unwrap_or(0.0);
-                                let mid_pts: PlotPoints = snap
-                                    .price_history
-                                    .iter()
-                                    .map(|p| [p.ts_sec - t0, p.mid])
-                                    .collect();
-                                let bid_pts: PlotPoints = snap
-                                    .price_history
-                                    .iter()
-                                    .filter(|p| p.bid > 0.0)
-                                    .map(|p| [p.ts_sec - t0, p.bid])
-                                    .collect();
-                                let ask_pts: PlotPoints = snap
-                                    .price_history
-                                    .iter()
-                                    .filter(|p| p.ask > 0.0)
-                                    .map(|p| [p.ts_sec - t0, p.ask])
-                                    .collect();
-
-                                let active_pos = snap
-                                    .open_positions
-                                    .iter()
-                                    .find(|p| p.ticker.eq_ignore_ascii_case(&snap.config.active_ticker));
-
-                                Plot::new("native_live_price_plot")
-                                    .height(chart_h)
-                                    .legend(Legend::default())
-                                    .x_axis_label("Seconds")
-                                    .y_axis_label("Contract Price ($)")
-                                    .show(ui, |plot_ui| {
-                                        plot_ui.line(Line::new(mid_pts).name("Mid").color(CYAN).width(2.0_f32));
-                                        plot_ui.line(Line::new(bid_pts).name("Bid").color(GREEN).width(1.2_f32));
-                                        plot_ui.line(Line::new(ask_pts).name("Ask").color(RED).width(1.2_f32));
-
-                                        if let Some(pos) = active_pos {
-                                            let tp = if pos.side == "LONG" {
-                                                pos.entry_price * (1.0 + snap.config.take_profit_bps / 10_000.0)
-                                            } else {
-                                                pos.entry_price * (1.0 - snap.config.take_profit_bps / 10_000.0)
-                                            };
-                                            let sl = if pos.side == "LONG" {
-                                                pos.entry_price * (1.0 - snap.config.stop_loss_bps / 10_000.0)
-                                            } else {
-                                                pos.entry_price * (1.0 + snap.config.stop_loss_bps / 10_000.0)
-                                            };
-                                            plot_ui.hline(
-                                                HLine::new(pos.entry_price)
-                                                    .name(format!("ENTRY ${:.4}", pos.entry_price))
-                                                    .color(AMBER)
-                                                    .width(1.5_f32),
-                                            );
-                                            plot_ui.hline(
-                                                HLine::new(tp)
-                                                    .name(format!("TP ${:.4}", tp))
-                                                    .color(GREEN)
-                                                    .style(egui_plot::LineStyle::dashed_dense()),
-                                            );
-                                            plot_ui.hline(
-                                                HLine::new(sl)
-                                                    .name(format!("SL ${:.4}", sl))
-                                                    .color(RED)
-                                                    .style(egui_plot::LineStyle::dashed_dense()),
-                                            );
-                                        }
-                                    });
+                                tv_chart::render_tv_chart(ui, snap, &mut self.tv_chart, chart_h);
                             }
                             ChartTab::EquityCurve => {
                                 let pts: PlotPoints = snap
