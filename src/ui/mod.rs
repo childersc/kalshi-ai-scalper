@@ -1047,8 +1047,9 @@ impl ScalperApp {
         let slider_frac = ((pos.unrealized_bps + sl_bps) / (sl_bps + tp_bps)).clamp(0.0, 1.0) as f32;
 
         let mut select_clicked = false;
+        let mut close_clicked = false;
 
-        egui::Frame::new()
+        let frame_resp = egui::Frame::new()
             .fill(if is_selected { Color32::from_rgb(24, 38, 58) } else { BG_CARD })
             .corner_radius(CornerRadius::same(6))
             .stroke(Stroke::new(if is_selected { 1.8_f32 } else { 1.0_f32 }, if is_selected { CYAN } else { side_col }))
@@ -1057,23 +1058,15 @@ impl ScalperApp {
                 ui.horizontal(|ui| {
                     icons::draw_instrument_icon(ui, &pos.ticker, 16.0);
                     let short_tkr = icons::short_symbol(&pos.ticker);
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new(format!("{} {} {:.2}", short_tkr, pos.side, pos.qty))
-                                    .strong()
-                                    .monospace()
-                                    .color(side_col),
-                            )
-                            .frame(false),
-                        )
-                        .on_hover_text("Click to open live chart for this position")
-                        .clicked()
-                    {
-                        select_clicked = true;
-                    }
+                    ui.label(
+                        RichText::new(format!("{} {} {:.2}", short_tkr, pos.side, pos.qty))
+                            .strong()
+                            .monospace()
+                            .color(side_col),
+                    );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.small_button("Close").clicked() {
+                            close_clicked = true;
                             let eng = self.engine.clone();
                             let tkr = pos.ticker.clone();
                             self.rt.spawn(async move {
@@ -1101,11 +1094,8 @@ impl ScalperApp {
                 });
 
                 let bar_w = ui.available_width().max(80.0);
-                let (slider_rect, slider_resp) =
-                    ui.allocate_exact_size(Vec2::new(bar_w, 16.0), egui::Sense::click());
-                if slider_resp.clicked() {
-                    select_clicked = true;
-                }
+                let (slider_rect, _slider_resp) =
+                    ui.allocate_exact_size(Vec2::new(bar_w, 16.0), egui::Sense::hover());
                 let painter = ui.painter();
                 let track_h = 5.0;
                 let cy = slider_rect.center().y;
@@ -1200,6 +1190,13 @@ impl ScalperApp {
                     );
                 }
             });
+
+        if !close_clicked
+            && ui.rect_contains_pointer(frame_resp.response.rect)
+            && ui.input(|i| i.pointer.primary_clicked())
+        {
+            select_clicked = true;
+        }
 
         if select_clicked {
             self.chart_tab = ChartTab::LivePrice;

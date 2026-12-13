@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-pub const APP_VERSION: &str = "4.0.0";
+pub const APP_VERSION: &str = "4.0.1";
 
 #[derive(Debug, Clone)]
 pub struct LogEntry {
@@ -753,21 +753,22 @@ impl Engine {
                 t
             ));
         }
-        let kc = self.inner.read().unwrap().kalshi_client.clone();
-        // Validate live before switching so we NEVER break the active ticker
-        let _ = kc.get_perp_market(&t).await?;
         self.cfg_store.update(|c| c.active_ticker = t.clone())?;
         {
             let mut g = self.inner.write().unwrap();
+            let cached_mkt = g
+                .all_markets
+                .iter()
+                .find(|m| m.ticker.eq_ignore_ascii_case(&t))
+                .cloned();
             g.tracker.reset(&t);
-            g.active_market = None;
+            g.active_market = cached_mkt;
             g.active_book = None;
             g.recent_trades.clear();
             g.last_poll_error.clear();
         }
         self.add_log("INFO", format!("Switched active Perp to {}", t));
         let _ = self.poll_once(false).await;
-        self.set_toast(format!("Switched chart to {}", t), false);
         Ok(())
     }
 
