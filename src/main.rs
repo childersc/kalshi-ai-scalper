@@ -46,7 +46,9 @@ fn main() -> eframe::Result<()> {
     let voice = voice::VoiceEngine::spawn(rt.handle(), &data_dir);
     let eng = Engine::new(cfg_store, ledger, Some(voice));
     eng.spawn_background_tasks(rt.handle());
-    rt.spawn(tv_server::start(eng.clone()));
+    if let Some(listener) = tv_server::bind_sync() {
+        rt.spawn(tv_server::serve(eng.clone(), listener));
+    }
 
     let mut viewport = eframe::egui::ViewportBuilder::default()
         .with_title(format!(
@@ -63,9 +65,7 @@ fn main() -> eframe::Result<()> {
         if ws.x.is_finite() && ws.y.is_finite() {
             viewport = viewport.with_position([ws.x, ws.y]);
         }
-        if ws.maximized {
-            viewport = viewport.with_maximized(true);
-        }
+        // Note: Maximize is applied on frame 2 inside ScalperApp so Windows places the window on the saved secondary monitor first!
     }
 
     let native_options = eframe::NativeOptions {

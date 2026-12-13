@@ -77,6 +77,7 @@ pub struct ScalperApp {
     // Window state persistence
     last_window_state: Option<WindowState>,
     last_window_save: std::time::Instant,
+    pending_maximize_frames: u8,
 
     // Embedded TradingView WebView2 (Windows native child viewport)
     #[cfg(target_os = "windows")]
@@ -114,6 +115,11 @@ impl ScalperApp {
         apply_terminal_theme(&cc.egui_ctx);
         let cfg = engine.cfg_store.get();
         let saved_ws = load_window_state(&data_dir);
+        let pending_max = if saved_ws.as_ref().map(|w| w.maximized).unwrap_or(false) {
+            2
+        } else {
+            0
+        };
         Self {
             engine,
             rt,
@@ -126,6 +132,7 @@ impl ScalperApp {
             bottom_tab: BottomTab::ClosedTrades,
             last_window_state: saved_ws,
             last_window_save: std::time::Instant::now(),
+            pending_maximize_frames: pending_max,
             #[cfg(target_os = "windows")]
             tv_webview: None,
             #[cfg(target_os = "windows")]
@@ -170,7 +177,7 @@ impl ScalperApp {
                 size: wry::dpi::LogicalSize::new(r.width() as f64, r.height() as f64).into(),
             };
             if self.tv_webview.is_none() && !self.tv_webview_failed {
-                let url = format!("http://127.0.0.1:{}", crate::tv_server::TV_PORT);
+                let url = format!("http://127.0.0.1:{}", crate::tv_server::active_port());
                 match wry::WebViewBuilder::new()
                     .with_url(&url)
                     .with_bounds(bounds)
@@ -205,6 +212,13 @@ impl ScalperApp {
     }
 
     fn persist_window_state_if_changed(&mut self, ctx: &egui::Context) {
+        if self.pending_maximize_frames > 0 {
+            self.pending_maximize_frames -= 1;
+            if self.pending_maximize_frames == 0 {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+            }
+            return;
+        }
         if self.last_window_save.elapsed() < std::time::Duration::from_secs(1) {
             return;
         }
@@ -213,9 +227,11 @@ impl ScalperApp {
         let minimized = vp.minimized.unwrap_or(false);
 
         let prev = self.last_window_state.clone();
-        let (x, y) = if !minimized && !maximized {
+        // Always record outer_rect.min even when maximized (+16px inset so it stays firmly inside the secondary monitor!)
+        let (x, y) = if !minimized {
             if let Some(outer) = vp.outer_rect {
-                (outer.min.x, outer.min.y)
+                let inset = if maximized { 16.0 } else { 0.0 };
+                (outer.min.x + inset, outer.min.y + inset)
             } else if let Some(ref p) = prev {
                 (p.x, p.y)
             } else {

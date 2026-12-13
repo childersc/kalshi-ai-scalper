@@ -1,16 +1,21 @@
 use crate::engine::Engine;
 use serde::Serialize;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 
-pub const TV_PORT: u16 = 18421;
+static ACTIVE_TV_PORT: AtomicU16 = AtomicU16::new(18421);
+
+pub fn active_port() -> u16 {
+    ACTIVE_TV_PORT.load(Ordering::Relaxed)
+}
 
 pub fn open_tv_window() {
-    let url = format!("http://127.0.0.1:{}", TV_PORT);
+    let url = format!("http://127.0.0.1:{}", active_port());
     #[cfg(target_os = "windows")]
     {
         let edge = std::process::Command::new("msedge")
@@ -314,9 +319,17 @@ async fn build_payload(
     }
 }
 
-pub async fn start(engine: Engine) {
-    let addr = format!("127.0.0.1:{}", TV_PORT);
-    let listener = match TcpListener::bind(&addr).await {
+pub fn bind_sync() -> Option<std::net::TcpListener> {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").ok()?;
+    let _ = listener.set_nonblocking(true);
+    if let Ok(addr) = listener.local_addr() {
+        ACTIVE_TV_PORT.store(addr.port(), Ordering::Relaxed);
+    }
+    Some(listener)
+}
+
+pub async fn serve(engine: Engine, std_listener: std::net::TcpListener) {
+    let listener = match TcpListener::from_std(std_listener) {
         Ok(l) => l,
         Err(_) => return,
     };
