@@ -117,30 +117,43 @@ fn short_sym(ticker: &str) -> String {
 
 type CandleCache = Arc<Mutex<HashMap<String, (Instant, Vec<HistCandleDto>)>>>;
 
+fn kline_interval_for_tf(tf_secs: i64) -> &'static str {
+    if tf_secs >= 604_800 {
+        "1w"
+    } else if tf_secs >= 86_400 {
+        "1d"
+    } else if tf_secs >= 3_600 {
+        "1h"
+    } else {
+        "1m"
+    }
+}
+
 async fn fetch_historical_candles(
     http: &reqwest::Client,
     cache: &CandleCache,
     sym: &str,
+    interval: &str,
 ) -> Vec<HistCandleDto> {
+    let cache_key = format!("{}_{}", sym, interval);
     {
         let guard = cache.lock().await;
-        if let Some((ts, candles)) = guard.get(sym) {
+        if let Some((ts, candles)) = guard.get(&cache_key) {
             if ts.elapsed() < Duration::from_secs(60) {
                 return candles.clone();
             }
         }
     }
 
-    // Try Binance US / Binance public 1m klines (200 bars) for instant full TradingView chart
     let pair = format!("{}USDT", sym);
     let urls = [
         format!(
-            "https://api.binance.us/api/v3/klines?symbol={}&interval=1m&limit=200",
-            pair
+            "https://api.binance.us/api/v3/klines?symbol={}&interval={}&limit=200",
+            pair, interval
         ),
         format!(
-            "https://api.binance.com/api/v3/klines?symbol={}&interval=1m&limit=200",
-            pair
+            "https://api.binance.com/api/v3/klines?symbol={}&interval={}&limit=200",
+            pair, interval
         ),
     ];
 
@@ -176,7 +189,7 @@ async fn fetch_historical_candles(
     }
 
     let mut guard = cache.lock().await;
-    guard.insert(sym.to_string(), (Instant::now(), result.clone()));
+    guard.insert(cache_key, (Instant::now(), result.clone()));
     result
 }
 
@@ -184,6 +197,7 @@ async fn build_payload(
     engine: &Engine,
     http: &reqwest::Client,
     cache: &CandleCache,
+    tf_secs: i64,
 ) -> ChartPayload {
     let snap = engine.snapshot();
     let ticker = snap.config.active_ticker.clone();
@@ -194,7 +208,8 @@ async fn build_payload(
         .map(|m| (m.title.clone(), m.leverage_estimate))
         .unwrap_or_else(|| (ticker.clone(), 1.0));
 
-    let mut hist_candles = fetch_historical_candles(http, cache, &short_symbol).await;
+    let interval = kline_interval_for_tf(tf_secs);
+    let mut hist_candles = fetch_historical_candles(http, cache, &short_symbol, interval).await;
 
     let ticks: Vec<ChartTickDto> = snap
         .price_history
@@ -380,7 +395,13 @@ pub async fn serve(engine: Engine, std_listener: std::net::TcpListener) {
             let path = first_line.split_whitespace().nth(1).unwrap_or("/");
 
             let (content_type, body) = if path.starts_with("/api/chart") {
-                let payload = build_payload(&eng, &http_c, &cache_c).await;
+                let tf_secs = path
+                    .split("tf=")
+                    .nth(1)
+                    .and_then(|s| s.split('&').next())
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .unwrap_or(60);
+                let payload = build_payload(&eng, &http_c, &cache_c, tf_secs).await;
                 let json = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into());
                 ("application/json; charset=utf-8", json)
             } else {
@@ -423,6 +444,13 @@ const TV_HTML: &str = r##"<!DOCTYPE html>
     display: none; position: fixed; top: 34px; left: 10px; z-index: 1000;
     min-width: 145px; background: #1e222d; border: 1px solid #363c4e; border-radius: 6px;
     box-shadow: 0 8px 24px rgba(0,0,0,0.6); padding: 4px 0; font-size: 12px;
+  }
+  .tf-dd-sep {
+    height: 1px; background: #2a2e39; margin: 4px 0;
+  }
+  .tf-dd-hdr {
+    padding: 3px 10px 2px 10px; font-size: 9.5px; font-weight: 700;
+    letter-spacing: 0.6px; color: #6b7280; text-transform: uppercase;
   }
   .tf-dd-row {
     display: flex; align-items: center; justify-content: space-between;
@@ -469,18 +497,32 @@ const TV_HTML: &str = r##"<!DOCTYPE html>
 </div>
 
 <script>
-const ALL_TFS = [
-  { secs: 5, label: '5s' },
-  { secs: 15, label: '15s' },
-  { secs: 30, label: '30s' },
-  { secs: 60, label: '1m' },
-  { secs: 180, label: '3m' },
-  { secs: 300, label: '5m' },
-  { secs: 900, label: '15m' },
-  { secs: 1800, label: '30m' },
-  { secs: 3600, label: '1h' },
+const TF_GROUPS = [
+  { name: 'Seconds', items: [
+    { secs: 5, label: '5s' },
+    { secs: 15, label: '15s' },
+    { secs: 30, label: '30s' },
+  ]},
+  { name: 'Minutes', items: [
+    { secs: 60, label: '1m' },
+    { secs: 180, label: '3m' },
+    { secs: 300, label: '5m' },
+    { secs: 900, label: '15m' },
+    { secs: 1800, label: '30m' },
+    { secs: 2700, label: '45m' },
+  ]},
+  { name: 'Hours', items: [
+    { secs: 3600, label: '1h' },
+    { secs: 7200, label: '2h' },
+    { secs: 14400, label: '4h' },
+  ]},
+  { name: 'Days & Weeks', items: [
+    { secs: 86400, label: '1D' },
+    { secs: 604800, label: '1W' },
+  ]},
 ];
-let favTfs = [15, 60, 300, 900];
+const ALL_TFS = TF_GROUPS.flatMap(g => g.items);
+let favTfs = [15, 60, 300, 900, 3600, 86400];
 try {
   const savedFav = JSON.parse(localStorage.getItem('tv_fav_tfs') || 'null');
   if (Array.isArray(savedFav) && savedFav.length) favTfs = savedFav;
@@ -538,29 +580,41 @@ function renderTimeframeControls() {
   }
 
   tfDropdown.innerHTML = '';
-  for (const t of ALL_TFS) {
-    const row = document.createElement('div');
-    row.className = 'tf-dd-row' + (t.secs === tfSecs ? ' active' : '');
-    const lbl = document.createElement('span');
-    lbl.textContent = t.label;
-    lbl.style.flex = '1';
-    lbl.onclick = () => {
-      tfDropdown.style.display = 'none';
-      selectTimeframe(t.secs);
-    };
-    const star = document.createElement('span');
-    const isFav = favTfs.includes(t.secs);
-    star.className = 'tf-star' + (isFav ? ' starred' : '');
-    star.textContent = isFav ? '★' : '☆';
-    star.title = isFav ? 'Remove from toolbar' : 'Pin to toolbar';
-    star.onclick = (e) => {
-      e.stopPropagation();
-      toggleFavTf(t.secs);
-    };
-    row.appendChild(lbl);
-    row.appendChild(star);
-    tfDropdown.appendChild(row);
-  }
+  TF_GROUPS.forEach((grp, idx) => {
+    if (idx > 0) {
+      const sep = document.createElement('div');
+      sep.className = 'tf-dd-sep';
+      tfDropdown.appendChild(sep);
+    }
+    const hdr = document.createElement('div');
+    hdr.className = 'tf-dd-hdr';
+    hdr.textContent = grp.name;
+    tfDropdown.appendChild(hdr);
+
+    for (const t of grp.items) {
+      const row = document.createElement('div');
+      row.className = 'tf-dd-row' + (t.secs === tfSecs ? ' active' : '');
+      const lbl = document.createElement('span');
+      lbl.textContent = t.label;
+      lbl.style.flex = '1';
+      lbl.onclick = () => {
+        tfDropdown.style.display = 'none';
+        selectTimeframe(t.secs);
+      };
+      const star = document.createElement('span');
+      const isFav = favTfs.includes(t.secs);
+      star.className = 'tf-star' + (isFav ? ' starred' : '');
+      star.textContent = isFav ? '★' : '☆';
+      star.title = isFav ? 'Remove from toolbar' : 'Pin to toolbar';
+      star.onclick = (e) => {
+        e.stopPropagation();
+        toggleFavTf(t.secs);
+      };
+      row.appendChild(lbl);
+      row.appendChild(star);
+      tfDropdown.appendChild(row);
+    }
+  });
 }
 
 document.getElementById('btn-tf-dd').addEventListener('click', (e) => {
@@ -769,7 +823,7 @@ function clearPriceLines() {
 
 async function refresh() {
   try {
-    const res = await fetch('/api/chart');
+    const res = await fetch('/api/chart?tf=' + tfSecs);
     const data = await res.json();
 
     const candles = buildCandles(data.hist_candles, data.ticks, tfSecs);
