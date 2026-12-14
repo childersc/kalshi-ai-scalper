@@ -2143,6 +2143,44 @@ impl ScalperApp {
                 if ctx.input(|i| i.viewport().close_requested()) {
                     close_requested = true;
                 }
+                egui::TopBottomPanel::bottom("settings_footer_panel")
+                    .frame(
+                        egui::Frame::new()
+                            .fill(BG_PANEL)
+                            .inner_margin(egui::Margin::symmetric(12, 8)),
+                    )
+                    .show(ctx, |ui| {
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("💾 Save & Apply")
+                                            .strong()
+                                            .color(Color32::BLACK),
+                                    )
+                                    .fill(GREEN),
+                                )
+                                .clicked()
+                            {
+                                self.settings_draft.active_ticker =
+                                    snap.config.active_ticker.clone();
+                                match self.engine.cfg_store.save(&self.settings_draft) {
+                                    Ok(_) => {
+                                        self.engine.reload_clients();
+                                        self.engine
+                                            .set_toast("Settings saved & applied!", false);
+                                        close_requested = true;
+                                    }
+                                    Err(e) => self
+                                        .engine
+                                        .set_toast(format!("Save error: {}", e), true),
+                                }
+                            }
+                            if ui.button("Cancel").clicked() {
+                                close_requested = true;
+                            }
+                        });
+                    });
                 egui::CentralPanel::default()
                     .frame(egui::Frame::new().fill(BG_PANEL).inner_margin(egui::Margin::same(12)))
                     .show(ctx, |ui| {
@@ -2476,27 +2514,6 @@ impl ScalperApp {
                                 .small()
                                 .color(RED),
                         );
-                    }
-                });
-
-                ui.separator();
-                ui.horizontal(|ui| {
-                    if ui
-                        .add(egui::Button::new(RichText::new("Save & Apply").strong().color(Color32::BLACK)).fill(GREEN))
-                        .clicked()
-                    {
-                        self.settings_draft.active_ticker = snap.config.active_ticker.clone();
-                        match self.engine.cfg_store.save(&self.settings_draft) {
-                            Ok(_) => {
-                                self.engine.reload_clients();
-                                self.engine.set_toast("Settings saved & applied!", false);
-                                close_requested = true;
-                            }
-                            Err(e) => self.engine.set_toast(format!("Save error: {}", e), true),
-                        }
-                    }
-                    if ui.button("Cancel").clicked() {
-                        close_requested = true;
                     }
                 });
                     });

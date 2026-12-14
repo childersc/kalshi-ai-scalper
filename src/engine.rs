@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-pub const APP_VERSION: &str = "4.4.0";
+pub const APP_VERSION: &str = "4.4.1";
 
 #[derive(Debug, Clone)]
 pub struct LogEntry {
@@ -1579,29 +1579,9 @@ impl Engine {
             let cur_cfg = eng.cfg_store.get();
             let cur_pos = eng.ledger.get_position(cur_cfg.mode.as_str(), &lmkt.ticker);
 
-            if dec.action == "EXIT"
-                && cur_pos.is_some()
-                && dec.confidence >= cur_cfg.min_ai_confidence
-            {
-                let p = cur_pos.unwrap();
-                let exit_px = if p.side == "LONG" {
-                    lbook.best_bid
-                } else {
-                    lbook.best_ask
-                };
-                if let Err(e) = eng
-                    .execute_exit(
-                        &cur_cfg,
-                        Some(&lmkt),
-                        &p,
-                        exit_px,
-                        true,
-                        &format!("Ollama AI exit: {}", dec.reasoning),
-                    )
-                    .await
-                {
-                    eng.add_log("ERROR", format!("AI exit failed: {}", e));
-                }
+            if dec.action == "EXIT" && cur_pos.is_some() {
+                // Do NOT panic-close open positions on short-term AI flow flickers;
+                // let our resting Maker TP, Stop Loss, Trailing Stop, and Max Hold Timer manage exits cleanly.
                 eng.publish_snapshot();
                 return;
             }
