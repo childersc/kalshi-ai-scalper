@@ -228,6 +228,108 @@ async fn fetch_kline_page(
     Vec::new()
 }
 
+fn yahoo_symbol_for(sym: &str) -> String {
+    match sym.to_uppercase().as_str() {
+        "GOLD" | "XAU" | "XAUUSD" => "GC=F".to_string(),
+        "SILVER" | "XAG" | "XAGUSD" => "SI=F".to_string(),
+        "OIL" | "WTI" | "USOIL" | "CRUDE" | "CL" => "CL=F".to_string(),
+        "BRENT" | "UKOIL" => "BZ=F".to_string(),
+        "NATGAS" | "NG" => "NG=F".to_string(),
+        "COPPER" | "HG" => "HG=F".to_string(),
+        "PLATINUM" | "XPT" => "PL=F".to_string(),
+        "US500" | "SP500" | "SPX" | "ES" => "ES=F".to_string(),
+        "USTECH100" | "NAS100" | "NDX" | "NQ" => "NQ=F".to_string(),
+        "US30" | "DJI" | "YM" => "YM=F".to_string(),
+        "US2000" | "RUT" | "RTY" => "RTY=F".to_string(),
+        "EURUSD" => "EURUSD=X".to_string(),
+        "GBPUSD" => "GBPUSD=X".to_string(),
+        "USDJPY" => "JPY=X".to_string(),
+        "AUDUSD" => "AUDUSD=X".to_string(),
+        "USDCAD" => "CAD=X".to_string(),
+        other => other.to_string(), // Direct equity ticker (MU, NVDA, TSLA, AAPL, etc.)
+    }
+}
+
+async fn fetch_yahoo_candles(
+    http: &reqwest::Client,
+    sym: &str,
+    interval: &str,
+) -> Vec<HistCandleDto> {
+    let y_sym = yahoo_symbol_for(sym);
+    let (y_int, y_range) = match interval {
+        "1w" => ("1wk", "5y"),
+        "1d" => ("1d", "1y"),
+        "1h" => ("1h", "1mo"),
+        "15m" => ("15m", "1mo"),
+        "5m" => ("5m", "1mo"),
+        _ => ("1m", "7d"),
+    };
+    let url = format!(
+        "https://query1.finance.yahoo.com/v8/finance/chart/{}?interval={}&range={}",
+        y_sym, y_int, y_range
+    );
+    let Ok(resp) = http
+        .get(&url)
+        .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
+        .timeout(Duration::from_secs(6))
+        .send()
+        .await
+    else {
+        return Vec::new();
+    };
+    if !resp.status().is_success() {
+        return Vec::new();
+    }
+    let Ok(v) = resp.json::<serde_json::Value>().await else {
+        return Vec::new();
+    };
+    let Some(res) = v
+        .get("chart")
+        .and_then(|c| c.get("result"))
+        .and_then(|r| r.as_array())
+        .and_then(|a| a.first())
+    else {
+        return Vec::new();
+    };
+    let Some(timestamps) = res.get("timestamp").and_then(|t| t.as_array()) else {
+        return Vec::new();
+    };
+    let Some(quote) = res
+        .get("indicators")
+        .and_then(|i| i.get("quote"))
+        .and_then(|q| q.as_array())
+        .and_then(|a| a.first())
+    else {
+        return Vec::new();
+    };
+    let opens = quote.get("open").and_then(|x| x.as_array());
+    let highs = quote.get("high").and_then(|x| x.as_array());
+    let lows = quote.get("low").and_then(|x| x.as_array());
+    let closes = quote.get("close").and_then(|x| x.as_array());
+    let (Some(opens), Some(highs), Some(lows), Some(closes)) = (opens, highs, lows, closes) else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::with_capacity(timestamps.len());
+    for i in 0..timestamps.len() {
+        let t = timestamps[i].as_i64().unwrap_or(0);
+        let o = opens.get(i).and_then(|x| x.as_f64()).unwrap_or(0.0);
+        let h = highs.get(i).and_then(|x| x.as_f64()).unwrap_or(0.0);
+        let l = lows.get(i).and_then(|x| x.as_f64()).unwrap_or(0.0);
+        let c = closes.get(i).and_then(|x| x.as_f64()).unwrap_or(0.0);
+        if t > 0 && o > 0.0 && c > 0.0 && h >= l && l > 0.0 {
+            out.push(HistCandleDto {
+                time: t,
+                open: o,
+                high: h,
+                low: l,
+                close: c,
+            });
+        }
+    }
+    out
+}
+
 fn merge_and_trim(
     mut base: Vec<HistCandleDto>,
     extra: Vec<HistCandleDto>,
@@ -286,7 +388,11 @@ async fn fetch_historical_candles(
     // 3. If we already have cached history, only fetch the tiny incremental delta since last candle!
     if let Some(cached) = existing {
         if let Some(last_t) = cached.last().map(|c| c.time) {
-            let delta = fetch_kline_page(http, &pair, interval, 1000, Some(last_t * 1000), None).await;
+            let mut delta =
+                fetch_kline_page(http, &pair, interval, 1000, Some(last_t * 1000), None).await;
+            if delta.is_empty() {
+                delta = fetch_yahoo_candles(http, sym, interval).await;
+            }
             let merged = if delta.is_empty() {
                 cached
             } else {
@@ -300,7 +406,7 @@ async fn fetch_historical_candles(
         }
     }
 
-    // 4. Cold start: paginate backwards up to 30 days and persist to disk so we never re-pull it!
+    // 4. Cold start: paginate backwards up to 30 days on Binance, or fall back to Yahoo Finance for Metals/Indices/Equities/FX!
     let mut collected: Vec<HistCandleDto> = Vec::with_capacity(target);
     let mut end_ms: Option<i64> = None;
     let max_pages = ((target + 999) / 1000).clamp(1, 10);
@@ -315,6 +421,13 @@ async fn fetch_historical_candles(
             break;
         }
         end_ms = Some((earliest_t - 1) * 1000);
+    }
+
+    if collected.is_empty() {
+        let y_candles = fetch_yahoo_candles(http, sym, interval).await;
+        if !y_candles.is_empty() {
+            collected = merge_and_trim(y_candles, Vec::new(), target);
+        }
     }
 
     if !collected.is_empty() {
