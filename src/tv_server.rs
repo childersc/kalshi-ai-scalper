@@ -1,6 +1,7 @@
 use crate::engine::Engine;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -34,7 +35,7 @@ pub fn open_tv_window() {
     let _ = open::that(url);
 }
 
-#[derive(Serialize, Clone)]
+#[derive(Serialize, Deserialize, Clone)]
 struct HistCandleDto {
     time: i64,
     open: f64,
@@ -124,44 +125,81 @@ fn kline_interval_for_tf(tf_secs: i64) -> &'static str {
         "1d"
     } else if tf_secs >= 3_600 {
         "1h"
+    } else if tf_secs >= 900 {
+        "15m"
+    } else if tf_secs >= 300 {
+        "5m"
     } else {
         "1m"
     }
 }
 
-async fn fetch_historical_candles(
-    http: &reqwest::Client,
-    cache: &CandleCache,
-    sym: &str,
-    interval: &str,
-) -> Vec<HistCandleDto> {
-    let cache_key = format!("{}_{}", sym, interval);
-    {
-        let guard = cache.lock().await;
-        if let Some((ts, candles)) = guard.get(&cache_key) {
-            if ts.elapsed() < Duration::from_secs(60) {
-                return candles.clone();
-            }
-        }
+fn target_candles_for_interval(interval: &str) -> usize {
+    match interval {
+        "1w" => 200,   // ~4 years
+        "1d" => 365,   // 1 year
+        "1h" => 720,   // 30 full days
+        "15m" => 2880, // 30 full days
+        "5m" => 8640,  // 30 full days
+        _ => 2880,     // 2 full days of 1m (ultra-fast; 5m/15m/1h hold full 30 days)
     }
+}
 
-    let pair = format!("{}USDT", sym);
+fn cache_file_path(sym: &str, interval: &str) -> PathBuf {
+    PathBuf::from("data")
+        .join("chart_cache")
+        .join(format!("{}_{}.json", sym.to_uppercase(), interval))
+}
+
+fn load_disk_cache(sym: &str, interval: &str) -> Option<Vec<HistCandleDto>> {
+    let path = cache_file_path(sym, interval);
+    let data = std::fs::read_to_string(path).ok()?;
+    let candles: Vec<HistCandleDto> = serde_json::from_str(&data).ok()?;
+    if candles.is_empty() {
+        None
+    } else {
+        Some(candles)
+    }
+}
+
+fn save_disk_cache(sym: &str, interval: &str, candles: &[HistCandleDto]) {
+    if candles.is_empty() {
+        return;
+    }
+    let path = cache_file_path(sym, interval);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string(candles) {
+        let _ = std::fs::write(path, json);
+    }
+}
+
+async fn fetch_kline_page(
+    http: &reqwest::Client,
+    pair: &str,
+    interval: &str,
+    limit: usize,
+    start_ms: Option<i64>,
+    end_ms: Option<i64>,
+) -> Vec<HistCandleDto> {
+    let mut query = format!("symbol={}&interval={}&limit={}", pair, interval, limit.min(1000));
+    if let Some(s) = start_ms {
+        query.push_str(&format!("&startTime={}", s));
+    }
+    if let Some(e) = end_ms {
+        query.push_str(&format!("&endTime={}", e));
+    }
     let urls = [
-        format!(
-            "https://api.binance.us/api/v3/klines?symbol={}&interval={}&limit=200",
-            pair, interval
-        ),
-        format!(
-            "https://api.binance.com/api/v3/klines?symbol={}&interval={}&limit=200",
-            pair, interval
-        ),
+        format!("https://api.binance.us/api/v3/klines?{}", query),
+        format!("https://api.binance.com/api/v3/klines?{}", query),
     ];
 
-    let mut result = Vec::new();
     for url in &urls {
-        if let Ok(resp) = http.get(url).timeout(Duration::from_secs(3)).send().await {
+        if let Ok(resp) = http.get(url).timeout(Duration::from_secs(4)).send().await {
             if resp.status().is_success() {
                 if let Ok(rows) = resp.json::<Vec<Vec<serde_json::Value>>>().await {
+                    let mut out = Vec::with_capacity(rows.len());
                     for r in rows {
                         if r.len() >= 5 {
                             let t_ms = r[0].as_i64().unwrap_or(0);
@@ -170,7 +208,7 @@ async fn fetch_historical_candles(
                             let low = r[3].as_str().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
                             let close = r[4].as_str().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
                             if t_ms > 0 && open > 0.0 && close > 0.0 {
-                                result.push(HistCandleDto {
+                                out.push(HistCandleDto {
                                     time: t_ms / 1000,
                                     open,
                                     high,
@@ -180,17 +218,111 @@ async fn fetch_historical_candles(
                             }
                         }
                     }
-                    if !result.is_empty() {
-                        break;
+                    if !out.is_empty() {
+                        return out;
                     }
                 }
             }
         }
     }
+    Vec::new()
+}
 
+fn merge_and_trim(
+    mut base: Vec<HistCandleDto>,
+    extra: Vec<HistCandleDto>,
+    max_len: usize,
+) -> Vec<HistCandleDto> {
+    base.extend(extra);
+    base.sort_by_key(|c| c.time);
+    // Deduplicate by timestamp keeping the latest candle data
+    let mut deduped: Vec<HistCandleDto> = Vec::with_capacity(base.len());
+    for c in base {
+        if let Some(last) = deduped.last_mut() {
+            if last.time == c.time {
+                *last = c;
+                continue;
+            }
+        }
+        deduped.push(c);
+    }
+    if deduped.len() > max_len {
+        let drop_n = deduped.len() - max_len;
+        deduped.drain(0..drop_n);
+    }
+    deduped
+}
+
+async fn fetch_historical_candles(
+    http: &reqwest::Client,
+    cache: &CandleCache,
+    sym: &str,
+    interval: &str,
+) -> Vec<HistCandleDto> {
+    let cache_key = format!("{}_{}", sym, interval);
+    let target = target_candles_for_interval(interval);
+
+    // 1. Check in-memory cache first
+    let mut existing: Option<Vec<HistCandleDto>> = None;
+    {
+        let guard = cache.lock().await;
+        if let Some((ts, candles)) = guard.get(&cache_key) {
+            if ts.elapsed() < Duration::from_secs(60) && !candles.is_empty() {
+                return candles.clone();
+            }
+            if !candles.is_empty() {
+                existing = Some(candles.clone());
+            }
+        }
+    }
+
+    // 2. If not in memory yet, load persisted 30-day cache from disk!
+    if existing.is_none() {
+        existing = load_disk_cache(sym, interval);
+    }
+
+    let pair = format!("{}USDT", sym);
+
+    // 3. If we already have cached history, only fetch the tiny incremental delta since last candle!
+    if let Some(cached) = existing {
+        if let Some(last_t) = cached.last().map(|c| c.time) {
+            let delta = fetch_kline_page(http, &pair, interval, 1000, Some(last_t * 1000), None).await;
+            let merged = if delta.is_empty() {
+                cached
+            } else {
+                let m = merge_and_trim(cached, delta, target);
+                save_disk_cache(sym, interval, &m);
+                m
+            };
+            let mut guard = cache.lock().await;
+            guard.insert(cache_key, (Instant::now(), merged.clone()));
+            return merged;
+        }
+    }
+
+    // 4. Cold start: paginate backwards up to 30 days and persist to disk so we never re-pull it!
+    let mut collected: Vec<HistCandleDto> = Vec::with_capacity(target);
+    let mut end_ms: Option<i64> = None;
+    let max_pages = ((target + 999) / 1000).clamp(1, 10);
+    for _ in 0..max_pages {
+        let page = fetch_kline_page(http, &pair, interval, 1000, None, end_ms).await;
+        if page.is_empty() {
+            break;
+        }
+        let earliest_t = page[0].time;
+        collected = merge_and_trim(page, collected, target);
+        if collected.len() >= target {
+            break;
+        }
+        end_ms = Some((earliest_t - 1) * 1000);
+    }
+
+    if !collected.is_empty() {
+        save_disk_cache(sym, interval, &collected);
+    }
     let mut guard = cache.lock().await;
-    guard.insert(cache_key, (Instant::now(), result.clone()));
-    result
+    guard.insert(cache_key, (Instant::now(), collected.clone()));
+    collected
 }
 
 async fn build_payload(
@@ -397,6 +529,37 @@ pub async fn serve(engine: Engine, std_listener: std::net::TcpListener) {
 
     let http = reqwest::Client::new();
     let cache: CandleCache = Arc::new(Mutex::new(HashMap::new()));
+
+    // Background pre-loader: warm 30-day chart histories for active ticker, watchlist & enabled instruments
+    // so clicking any chart loads instantly without re-pulling 30 days!
+    {
+        let eng_pre = engine.clone();
+        let http_pre = http.clone();
+        let cache_pre = cache.clone();
+        tokio::spawn(async move {
+            let snap = eng_pre.snapshot();
+            let mut tickers = Vec::new();
+            tickers.push(snap.config.active_ticker.clone());
+            for t in &snap.config.enabled_instruments {
+                if !tickers.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+                    tickers.push(t.clone());
+                }
+            }
+            for t in &snap.config.watchlist {
+                if !tickers.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+                    tickers.push(t.clone());
+                }
+            }
+            // Pre-load 5m, 15m, 1h, and 1m in order of priority
+            for t in tickers {
+                let sym = short_sym(&t);
+                for interval in ["5m", "15m", "1h", "1m"] {
+                    let _ = fetch_historical_candles(&http_pre, &cache_pre, &sym, interval).await;
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                }
+            }
+        });
+    }
 
     loop {
         let Ok((mut socket, _)) = listener.accept().await else {
