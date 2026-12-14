@@ -179,9 +179,7 @@ impl ScalperApp {
 
     #[cfg(target_os = "windows")]
     fn sync_embedded_tv(&mut self, frame: &eframe::Frame, rect: Option<egui::Rect>) {
-        let modal_open = self.show_settings
-            || self.show_pem_editor
-            || self.show_kill_confirm
+        let modal_open = self.show_kill_confirm
             || self.show_live_start_confirm
             || self.show_reset_paper
             || self.show_update_modal;
@@ -2134,14 +2132,21 @@ impl ScalperApp {
     }
 
     fn render_settings_window(&mut self, ctx: &egui::Context, snap: &AppSnapshot) {
-        let mut open = self.show_settings;
         let mut close_requested = false;
-        egui::Window::new("⚙ Kalshi Perps & Local Ollama Settings")
-            .open(&mut open)
-            .resizable(true)
-            .default_width(560.0)
-            .show(ctx, |ui| {
-                egui::ScrollArea::vertical().max_height(540.0).show(ui, |ui| {
+        ctx.show_viewport_immediate(
+            egui::ViewportId::from_hash_of("kalshi_settings_viewport"),
+            egui::ViewportBuilder::default()
+                .with_title("⚙ Kalshi Perps & Local Ollama Settings")
+                .with_inner_size([620.0, 700.0])
+                .with_min_inner_size([480.0, 420.0]),
+            |ctx, _class| {
+                if ctx.input(|i| i.viewport().close_requested()) {
+                    close_requested = true;
+                }
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::new().fill(BG_PANEL).inner_margin(egui::Margin::same(12)))
+                    .show(ctx, |ui| {
+                        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                     egui::CollapsingHeader::new(
                         RichText::new("⚡ Quick JSON Settings Patch (Paste & Apply)")
                             .strong()
@@ -2496,8 +2501,12 @@ impl ScalperApp {
                         close_requested = true;
                     }
                 });
-            });
-        self.show_settings = open && !close_requested;
+                    });
+            },
+        );
+        if close_requested {
+            self.show_settings = false;
+        }
     }
 
     fn render_kill_confirm(&mut self, ctx: &egui::Context) {

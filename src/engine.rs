@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-pub const APP_VERSION: &str = "4.3.6";
+pub const APP_VERSION: &str = "4.3.7";
 
 #[derive(Debug, Clone)]
 pub struct LogEntry {
