@@ -191,7 +191,7 @@ impl Default for Config {
             max_total_margin_usd: 8.0,
             max_leverage: 3.0,
             max_daily_loss_usd: 2.5,
-            max_consecutive_losses: 4,
+            max_consecutive_losses: 0,
 
             voice_enabled: true,
             voice_engine: "kokoro".to_string(),

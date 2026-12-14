@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-pub const APP_VERSION: &str = "4.3.7";
+pub const APP_VERSION: &str = "4.3.8";
 
 #[derive(Debug, Clone)]
 pub struct LogEntry {
@@ -1256,13 +1256,6 @@ impl Engine {
             self.stop_bot(&format!(
                 "Daily loss limit hit (${:.2} <= -${:.2})",
                 stats.daily_net_pnl_usd, cfg.max_daily_loss_usd
-            ));
-            return Ok(());
-        }
-        if cfg.max_consecutive_losses > 0 && stats.consecutive_losses >= cfg.max_consecutive_losses {
-            self.stop_bot(&format!(
-                "Consecutive loss guardrail hit ({} straight losses)",
-                stats.consecutive_losses
             ));
             return Ok(());
         }

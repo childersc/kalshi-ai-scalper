@@ -2335,8 +2335,6 @@ impl ScalperApp {
 
                         ui.label("Max Daily Loss ($):");
                         ui.add(egui::DragValue::new(&mut self.settings_draft.max_daily_loss_usd).speed(0.25).range(0.5..=10000.0));
-                        ui.label("Max Consec Losses:");
-                        ui.add(egui::DragValue::new(&mut self.settings_draft.max_consecutive_losses).range(0..=50));
                         ui.end_row();
 
                         ui.label("Take Profit (bps):");
