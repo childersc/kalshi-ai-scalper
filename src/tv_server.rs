@@ -1133,6 +1133,7 @@ async function refresh() {
         ema9Series.setData(ema9);
         ema21Series.setData(ema21);
         lastSeriesLen = candles.length;
+        lastPriceLineKey = '';
         if (switched) {
           lastTicker = data.ticker;
           restoreViewportSettings();
@@ -1167,17 +1168,17 @@ async function refresh() {
       clearPriceLines();
       if (data.active_pos) {
         const p = data.active_pos;
-        priceLines.push(candleSeries.createPriceLine({ price: p.entry_price, color: '#3b82f6', lineWidth: 2, lineStyle: 0, title: `ENTRY ${p.side}` }));
-        if (p.tp_price > 0) priceLines.push(candleSeries.createPriceLine({ price: p.tp_price, color: '#22c55e', lineWidth: 1.5, lineStyle: 2, title: 'TP' }));
-        if (p.sl_price > 0) priceLines.push(candleSeries.createPriceLine({ price: p.sl_price, color: '#ef4444', lineWidth: 1.5, lineStyle: 2, title: 'SL' }));
+        if (p.entry_price > 0) priceLines.push(candleSeries.createPriceLine({ price: p.entry_price, color: '#3b82f6', lineWidth: 2, lineStyle: 0, axisLabelVisible: true, title: `ENTRY ${p.side}` }));
+        if (p.tp_price > 0) priceLines.push(candleSeries.createPriceLine({ price: p.tp_price, color: '#22c55e', lineWidth: 2, lineStyle: 2, axisLabelVisible: true, title: 'TP' }));
+        if (p.sl_price > 0) priceLines.push(candleSeries.createPriceLine({ price: p.sl_price, color: '#ef4444', lineWidth: 2, lineStyle: 2, axisLabelVisible: true, title: 'SL' }));
       }
       if (data.pending && data.pending.price > 0) {
-        priceLines.push(candleSeries.createPriceLine({ price: data.pending.price, color: '#38bdf8', lineWidth: 1.5, lineStyle: 3, title: `LIMIT ${data.pending.side}` }));
+        priceLines.push(candleSeries.createPriceLine({ price: data.pending.price, color: '#38bdf8', lineWidth: 2, lineStyle: 3, axisLabelVisible: true, title: `LIMIT ${data.pending.side}` }));
       }
       if (data.is_ranging && data.range_high > 0 && data.range_low > 0) {
         const rngTf = (data.hist_candles && data.hist_candles.length >= 15) ? '45m' : '3m';
-        priceLines.push(candleSeries.createPriceLine({ price: data.range_high, color: '#a855f7', lineWidth: 1.5, lineStyle: 2, title: `${rngTf} RANGE TOP` }));
-        priceLines.push(candleSeries.createPriceLine({ price: data.range_low, color: '#a855f7', lineWidth: 1.5, lineStyle: 2, title: `${rngTf} RANGE BOT` }));
+        priceLines.push(candleSeries.createPriceLine({ price: data.range_high, color: '#a855f7', lineWidth: 1, lineStyle: 2, axisLabelVisible: true, title: `${rngTf} RANGE TOP` }));
+        priceLines.push(candleSeries.createPriceLine({ price: data.range_low, color: '#a855f7', lineWidth: 1, lineStyle: 2, axisLabelVisible: true, title: `${rngTf} RANGE BOT` }));
       }
     }
 
