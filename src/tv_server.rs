@@ -267,6 +267,27 @@ async fn build_payload(
         if htf_high > htf_low && htf_low.is_finite() {
             engine.update_htf_range(&ticker, htf_high, htf_low);
         }
+
+        // Compute Higher-Timeframe (5m EMA-9 vs EMA-21 equivalent: 1m EMA-45 vs EMA-105) trend
+        // so AutoTrend strictly follows the real 5m trend and blocks counter-trend entries!
+        let mut ema_fast = hist_candles[0].close;
+        let mut ema_slow = hist_candles[0].close;
+        let af = 2.0 / 46.0;
+        let aslow = 2.0 / 106.0;
+        for c in &hist_candles[1..] {
+            if c.close > 0.0 {
+                ema_fast = af * c.close + (1.0 - af) * ema_fast;
+                ema_slow = aslow * c.close + (1.0 - aslow) * ema_slow;
+            }
+        }
+        let last_close = hist_candles.last().map(|c| c.close).unwrap_or(0.0);
+        if ema_slow > 0.0 && last_close > 0.0 {
+            let price_vs_slow = ((last_close - ema_slow) / ema_slow) * 10_000.0;
+            let fast_vs_slow = ((ema_fast - ema_slow) / ema_slow) * 10_000.0;
+            // Average price-vs-EMA21 and EMA9-vs-EMA21 for clean, lag-resistant trend direction
+            let htf_trend_bps = 0.6 * price_vs_slow + 0.4 * fast_vs_slow;
+            engine.update_htf_trend(&ticker, htf_trend_bps);
+        }
     }
 
     let active_pos = snap

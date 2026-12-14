@@ -331,16 +331,16 @@ impl Client {
         // Build strictly whitelisted & clamped patch map
         let mut safe_patch = serde_json::Map::new();
         if let Some(x) = parsed.get("take_profit_bps").and_then(|v| v.as_f64()) {
-            safe_patch.insert("take_profit_bps".into(), serde_json::json!(x.clamp(20.0, 60.0)));
+            safe_patch.insert("take_profit_bps".into(), serde_json::json!(x.clamp(22.0, 90.0)));
         }
         if let Some(x) = parsed.get("stop_loss_bps").and_then(|v| v.as_f64()) {
-            safe_patch.insert("stop_loss_bps".into(), serde_json::json!(x.clamp(14.0, 50.0)));
+            safe_patch.insert("stop_loss_bps".into(), serde_json::json!(x.clamp(30.0, 85.0)));
         }
         if let Some(x) = parsed.get("trailing_stop_bps").and_then(|v| v.as_f64()) {
-            safe_patch.insert("trailing_stop_bps".into(), serde_json::json!(x.clamp(0.0, 25.0)));
+            safe_patch.insert("trailing_stop_bps".into(), serde_json::json!(x.clamp(0.0, 35.0)));
         }
         if let Some(x) = parsed.get("max_hold_seconds").and_then(|v| v.as_u64()) {
-            safe_patch.insert("max_hold_seconds".into(), serde_json::json!(x.clamp(180, 1800)));
+            safe_patch.insert("max_hold_seconds".into(), serde_json::json!(x.clamp(600, 3600)));
         }
         if let Some(x) = parsed.get("signal_threshold").and_then(|v| v.as_f64()) {
             safe_patch.insert("signal_threshold".into(), serde_json::json!(x.clamp(0.15, 0.45)));

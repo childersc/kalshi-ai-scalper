@@ -176,9 +176,9 @@ impl Default for Config {
             prefer_maker_orders: true,
             maker_order_ttl_sec: 12,
             take_profit_bps: 35.0,
-            stop_loss_bps: 28.0,
-            trailing_stop_bps: 14.0,
-            max_hold_seconds: 300,
+            stop_loss_bps: 45.0,
+            trailing_stop_bps: 18.0,
+            max_hold_seconds: 1800,
             min_net_edge_bps: 8.0,
             max_spread_bps: 10.0,
             cooldown_seconds: 6,
@@ -247,6 +247,12 @@ impl Config {
         self.max_leverage = self.max_leverage.clamp(1.0, 20.0);
         if self.max_daily_loss_usd <= 0.0 {
             self.max_daily_loss_usd = 2.5;
+        }
+        // Always enforce fee-clearing positive-PnL Take-Profit floor on load/save
+        let min_fee_positive_tp =
+            (self.default_taker_fee_bps + self.default_maker_fee_bps + 6.0).max(20.0);
+        if self.take_profit_bps < min_fee_positive_tp {
+            self.take_profit_bps = min_fee_positive_tp;
         }
         if self.take_profit_bps < 2.0 {
             self.take_profit_bps = 35.0;

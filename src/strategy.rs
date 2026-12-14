@@ -91,6 +91,7 @@ pub struct MicrostructureTracker {
     consec_bear: usize,
     htf_range_high: f64,
     htf_range_low: f64,
+    htf_trend_bps: Option<f64>,
 }
 
 impl MicrostructureTracker {
@@ -109,6 +110,7 @@ impl MicrostructureTracker {
             consec_bear: 0,
             htf_range_high: 0.0,
             htf_range_low: 0.0,
+            htf_trend_bps: None,
         }
     }
 
@@ -116,6 +118,12 @@ impl MicrostructureTracker {
         if self.ticker.eq_ignore_ascii_case(ticker) && high > low && low > 0.0 {
             self.htf_range_high = high;
             self.htf_range_low = low;
+        }
+    }
+
+    pub fn set_htf_trend(&mut self, ticker: &str, trend_bps: f64) {
+        if self.ticker.eq_ignore_ascii_case(ticker) && trend_bps.is_finite() {
+            self.htf_trend_bps = Some(trend_bps);
         }
     }
 
@@ -132,6 +140,7 @@ impl MicrostructureTracker {
         self.consec_bear = 0;
         self.htf_range_high = 0.0;
         self.htf_range_low = 0.0;
+        self.htf_trend_bps = None;
     }
 
     pub fn history(&self) -> Vec<PriceTick> {
@@ -265,14 +274,18 @@ impl MicrostructureTracker {
             self.consec_bear = 0;
         }
 
-        let macro_trend_bps = if self.ema_macro > 0.0 && mid > 0.0 {
+        let tick_macro_bps = if self.ema_macro > 0.0 && mid > 0.0 {
             ((mid - self.ema_macro) / self.ema_macro) * 10_000.0
         } else {
             0.0
         };
-        let macro_trend = if macro_trend_bps >= 3.0 {
+        let (macro_trend_bps, trend_thresh) = match self.htf_trend_bps {
+            Some(htf_bps) => (htf_bps, 6.0),
+            None => (tick_macro_bps, 3.0),
+        };
+        let macro_trend = if macro_trend_bps >= trend_thresh {
             "BULL"
-        } else if macro_trend_bps <= -3.0 {
+        } else if macro_trend_bps <= -trend_thresh {
             "BEAR"
         } else {
             "FLAT"

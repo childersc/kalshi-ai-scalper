@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-pub const APP_VERSION: &str = "4.3.9";
+pub const APP_VERSION: &str = "4.4.0";
 
 #[derive(Debug, Clone)]
 pub struct LogEntry {
@@ -134,6 +134,7 @@ struct EngineInner {
     tracker: MicrostructureTracker,
     bg_trackers: HashMap<String, MicrostructureTracker>,
     htf_ranges: HashMap<String, (f64, f64)>,
+    htf_trends: HashMap<String, f64>,
     bg_scan_idx: usize,
     last_snap: MicrostructureSnapshot,
     last_quant: QuantSignal,
@@ -203,6 +204,7 @@ impl Engine {
             tracker: MicrostructureTracker::new(600),
             bg_trackers: HashMap::new(),
             htf_ranges: HashMap::new(),
+            htf_trends: HashMap::new(),
             bg_scan_idx: 0,
             last_snap: MicrostructureSnapshot::default(),
             last_quant: QuantSignal::default(),
@@ -256,6 +258,18 @@ impl Engine {
             g.tracker.set_htf_range(ticker, high, low);
             if let Some(bg) = g.bg_trackers.get_mut(&key) {
                 bg.set_htf_range(ticker, high, low);
+            }
+        }
+    }
+
+    pub fn update_htf_trend(&self, ticker: &str, trend_bps: f64) {
+        if trend_bps.is_finite() {
+            let key = ticker.to_uppercase();
+            let mut g = self.inner.write().unwrap();
+            g.htf_trends.insert(key.clone(), trend_bps);
+            g.tracker.set_htf_trend(ticker, trend_bps);
+            if let Some(bg) = g.bg_trackers.get_mut(&key) {
+                bg.set_htf_trend(ticker, trend_bps);
             }
         }
     }
@@ -2635,12 +2649,16 @@ impl Engine {
             let mut g = self.inner.write().unwrap();
             let tkr_key = ticker.to_uppercase();
             let htf_opt = g.htf_ranges.get(&tkr_key).copied();
+            let htf_trend_opt = g.htf_trends.get(&tkr_key).copied();
             let tr = g
                 .bg_trackers
                 .entry(tkr_key)
                 .or_insert_with(|| MicrostructureTracker::new(300));
             if let Some((rh, rl)) = htf_opt {
                 tr.set_htf_range(&ticker, rh, rl);
+            }
+            if let Some(tbps) = htf_trend_opt {
+                tr.set_htf_trend(&ticker, tbps);
             }
             tr.update(&mkt, &ob, &trades, maker_bps, taker_bps)
         };
