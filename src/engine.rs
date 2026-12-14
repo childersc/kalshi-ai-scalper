@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-pub const APP_VERSION: &str = "4.3.8";
+pub const APP_VERSION: &str = "4.3.9";
 
 #[derive(Debug, Clone)]
 pub struct LogEntry {
@@ -426,6 +426,11 @@ impl Engine {
         let suggestion = oc.suggest_tuning_patch(&cfg.ollama_model, &report).await?;
         let mut updated_cfg = self.cfg_store.get();
         let count = updated_cfg.apply_json_patch(&suggestion.patch_json)?;
+        // Guarantee Take-Profit ALWAYS clears round-trip fees with positive net P&L (even on Taker exits)
+        let min_fee_positive_tp = (updated_cfg.default_taker_fee_bps + updated_cfg.default_maker_fee_bps + 6.0).max(20.0);
+        if updated_cfg.take_profit_bps < min_fee_positive_tp {
+            updated_cfg.take_profit_bps = min_fee_positive_tp;
+        }
         self.cfg_store.save(&updated_cfg)?;
 
         let note = format!(
