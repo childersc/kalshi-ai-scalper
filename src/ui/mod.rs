@@ -1695,7 +1695,9 @@ impl ScalperApp {
                                             }
                                         });
                                     }
-                                    let (timer_txt, timer_col) = if held >= snap.config.max_hold_seconds as f64 {
+                                    let (timer_txt, timer_col) = if snap.config.max_hold_seconds == 0 {
+                                        (format!("⏱ {} (∞)", fmt_mmss(held)), TEXT_PRI)
+                                    } else if held >= snap.config.max_hold_seconds as f64 {
                                         let ot_cap = (snap.config.max_hold_seconds as f64) * 1.5;
                                         let ot_rem = (ot_cap - held).max(0.0);
                                         (format!("⏱ OT {}", fmt_mmss(ot_rem)), AMBER)
@@ -2384,7 +2386,7 @@ impl ScalperApp {
                         ui.label("Trailing Stop (bps):");
                         ui.add(egui::DragValue::new(&mut self.settings_draft.trailing_stop_bps).speed(1.0).range(0.0..=300.0));
                         ui.label("Max Hold (sec):");
-                        ui.add(egui::DragValue::new(&mut self.settings_draft.max_hold_seconds).range(5..=3600));
+                        ui.add(egui::DragValue::new(&mut self.settings_draft.max_hold_seconds).range(0..=3600).suffix("s (0=OFF)"));
                         ui.end_row();
 
                         ui.label("Poll Loop (ms):");

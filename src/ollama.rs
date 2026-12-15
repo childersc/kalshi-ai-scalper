@@ -339,9 +339,7 @@ impl Client {
         if let Some(x) = parsed.get("trailing_stop_bps").and_then(|v| v.as_f64()) {
             safe_patch.insert("trailing_stop_bps".into(), serde_json::json!(x.clamp(0.0, 35.0)));
         }
-        if let Some(x) = parsed.get("max_hold_seconds").and_then(|v| v.as_u64()) {
-            safe_patch.insert("max_hold_seconds".into(), serde_json::json!(x.clamp(600, 3600)));
-        }
+        // Do not override user's max_hold_seconds (0 = no timer, hold until TP/SL/Trailing)
         if let Some(x) = parsed.get("signal_threshold").and_then(|v| v.as_f64()) {
             safe_patch.insert("signal_threshold".into(), serde_json::json!(x.clamp(0.15, 0.45)));
         }

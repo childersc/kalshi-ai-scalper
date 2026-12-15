@@ -178,7 +178,7 @@ impl Default for Config {
             take_profit_bps: 35.0,
             stop_loss_bps: 45.0,
             trailing_stop_bps: 18.0,
-            max_hold_seconds: 1800,
+            max_hold_seconds: 0,
             min_net_edge_bps: 8.0,
             max_spread_bps: 10.0,
             cooldown_seconds: 6,
@@ -269,7 +269,7 @@ impl Config {
         if self.cooldown_seconds < 1 {
             self.cooldown_seconds = 1;
         }
-        if self.max_hold_seconds < 5 {
+        if self.max_hold_seconds > 0 && self.max_hold_seconds < 5 {
             self.max_hold_seconds = 15;
         }
         if self.default_maker_fee_bps < 0.0 {
