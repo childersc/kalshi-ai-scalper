@@ -967,7 +967,8 @@ function restoreViewportSettings() {
       autoScale = true;
       updateAutoScaleBtn();
       chart.priceScale('right').applyOptions({ autoScale: true });
-      chart.timeScale().fitContent();
+      const n = lastSeriesLen || 120;
+      chart.timeScale().setVisibleLogicalRange({ from: Math.max(0, n - 120), to: n + 10 });
       return;
     }
     const vp = JSON.parse(raw);
@@ -977,13 +978,14 @@ function restoreViewportSettings() {
     if (vp.barSpacing && Number.isFinite(vp.barSpacing)) {
       chart.timeScale().applyOptions({ barSpacing: vp.barSpacing });
     }
-    if (vp.from !== null && vp.to !== null && Number.isFinite(vp.from) && Number.isFinite(vp.to)) {
-      chart.timeScale().setVisibleLogicalRange({ from: vp.from, to: vp.to });
-    } else {
-      chart.timeScale().fitContent();
-    }
+    const n = lastSeriesLen || 120;
+    const span = (vp.from !== null && vp.to !== null && Number.isFinite(vp.from) && Number.isFinite(vp.to))
+      ? Math.max(20, Math.min(400, vp.to - vp.from))
+      : 120;
+    chart.timeScale().setVisibleLogicalRange({ from: Math.max(0, n - span), to: n + 10 });
   } catch (e) {
-    chart.timeScale().fitContent();
+    const n = lastSeriesLen || 120;
+    chart.timeScale().setVisibleLogicalRange({ from: Math.max(0, n - 120), to: n + 10 });
   }
 }
 
@@ -991,7 +993,8 @@ function resetChartView() {
   autoScale = true;
   updateAutoScaleBtn();
   chart.priceScale('right').applyOptions({ autoScale: true });
-  chart.timeScale().fitContent();
+  const n = lastSeriesLen || 120;
+  chart.timeScale().setVisibleLogicalRange({ from: Math.max(0, n - 120), to: n + 10 });
   try { localStorage.removeItem('tv_vp_' + tfSecs); } catch (e) {}
   setTimeout(drawOverlay, 30);
 }
