@@ -643,33 +643,64 @@ pub async fn serve(engine: Engine, std_listener: std::net::TcpListener) {
     let http = reqwest::Client::new();
     let cache: CandleCache = Arc::new(Mutex::new(HashMap::new()));
 
-    // Background pre-loader: warm 30-day chart histories for active ticker, watchlist & enabled instruments
-    // so clicking any chart loads instantly without re-pulling 30 days!
+    // Background pre-loader & continuous 5m HTF Trend sync:
+    // 1) Warms 30-day chart histories for active ticker, watchlist & enabled instruments
+    // 2) Continuously pushes 5m EMA-9/EMA-21 trend into engine for EVERY enabled/watchlist ticker
+    //    so the Multi-Scanner strictly obeys trend direction even on background charts!
     {
         let eng_pre = engine.clone();
         let http_pre = http.clone();
         let cache_pre = cache.clone();
         tokio::spawn(async move {
-            let snap = eng_pre.snapshot();
-            let mut tickers = Vec::new();
-            tickers.push(snap.config.active_ticker.clone());
-            for t in &snap.config.enabled_instruments {
-                if !tickers.iter().any(|x| x.eq_ignore_ascii_case(t)) {
-                    tickers.push(t.clone());
+            let mut first_pass = true;
+            loop {
+                let snap = eng_pre.snapshot();
+                let mut tickers = Vec::new();
+                tickers.push(snap.config.active_ticker.clone());
+                for t in &snap.config.enabled_instruments {
+                    if !tickers.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+                        tickers.push(t.clone());
+                    }
                 }
-            }
-            for t in &snap.config.watchlist {
-                if !tickers.iter().any(|x| x.eq_ignore_ascii_case(t)) {
-                    tickers.push(t.clone());
+                for t in &snap.config.watchlist {
+                    if !tickers.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+                        tickers.push(t.clone());
+                    }
                 }
-            }
-            // Pre-load 5m, 15m, 1h, and 1m in order of priority
-            for t in tickers {
-                let sym = short_sym(&t);
-                for interval in ["5m", "15m", "1h", "1m"] {
-                    let _ = fetch_historical_candles(&http_pre, &cache_pre, &sym, interval).await;
-                    tokio::time::sleep(Duration::from_millis(120)).await;
+                for t in &tickers {
+                    let sym = short_sym(t);
+                    let candles_5m = fetch_historical_candles(&http_pre, &cache_pre, &sym, "5m").await;
+                    if candles_5m.len() >= 25 {
+                        // Exact 5m EMA-9 vs EMA-21 trend in bps (scale-invariant!)
+                        let mut ema9 = candles_5m[0].close;
+                        let mut ema21 = candles_5m[0].close;
+                        let a9 = 2.0 / 10.0;
+                        let a21 = 2.0 / 22.0;
+                        for c in &candles_5m[1..] {
+                            if c.close > 0.0 {
+                                ema9 = a9 * c.close + (1.0 - a9) * ema9;
+                                ema21 = a21 * c.close + (1.0 - a21) * ema21;
+                            }
+                        }
+                        let last_c = candles_5m.last().map(|c| c.close).unwrap_or(0.0);
+                        if ema21 > 0.0 && last_c > 0.0 {
+                            let price_vs_21 = ((last_c - ema21) / ema21) * 10_000.0;
+                            let ema9_vs_21 = ((ema9 - ema21) / ema21) * 10_000.0;
+                            let htf_trend_bps = 0.6 * price_vs_21 + 0.4 * ema9_vs_21;
+                            eng_pre.update_htf_trend(t, htf_trend_bps);
+                        }
+                    }
+                    if first_pass {
+                        for interval in ["15m", "1h", "1m"] {
+                            let _ = fetch_historical_candles(&http_pre, &cache_pre, &sym, interval).await;
+                            tokio::time::sleep(Duration::from_millis(120)).await;
+                        }
+                    } else {
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                    }
                 }
+                first_pass = false;
+                tokio::time::sleep(Duration::from_secs(60)).await;
             }
         });
     }

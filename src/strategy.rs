@@ -376,7 +376,6 @@ pub fn is_direction_allowed(
 ) -> Result<(), String> {
     use crate::config::DirectionBias;
     match bias {
-        DirectionBias::Both => Ok(()),
         DirectionBias::LongOnly => {
             if side == "SHORT" {
                 Err("Direction Bias locked to LONG ONLY".into())
@@ -391,15 +390,15 @@ pub fn is_direction_allowed(
                 Ok(())
             }
         }
-        DirectionBias::AutoTrend => {
+        DirectionBias::AutoTrend | DirectionBias::Both => {
             if snap.macro_trend == "BEAR" && side == "LONG" {
                 Err(format!(
-                    "Auto-Trend blocked counter-trend LONG (Macro BEAR {:+.1}bps)",
+                    "Trend Guard blocked counter-trend LONG (Macro BEAR {:+.1}bps)",
                     snap.macro_trend_bps
                 ))
             } else if snap.macro_trend == "BULL" && side == "SHORT" {
                 Err(format!(
-                    "Auto-Trend blocked counter-trend SHORT (Macro BULL {:+.1}bps)",
+                    "Trend Guard blocked counter-trend SHORT (Macro BULL {:+.1}bps)",
                     snap.macro_trend_bps
                 ))
             } else {
@@ -709,6 +708,22 @@ pub fn evaluate_entry(
                 ),
             };
         }
+    }
+
+    // Strict Regime Separation:
+    // - If market is SIDEWAYS (macro_trend == "FLAT"), ONLY take range-bound trades (handled above).
+    // - Never take random momentum/fade entries in a sideways market!
+    if snap.macro_trend == "FLAT" {
+        return QuantSignal {
+            action: "HOLD".into(),
+            score,
+            entry_style: style.into(),
+            reason: format!(
+                "SIDEWAYS market ({:+.1}bps): waiting for valid Range Bottom (<=22%) or Top (>=78%)",
+                snap.macro_trend_bps
+            ),
+            ..Default::default()
+        };
     }
 
     let thresh = cfg.signal_threshold.clamp(0.05, 0.80);
