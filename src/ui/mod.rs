@@ -2015,11 +2015,11 @@ impl ScalperApp {
                                             .min_col_width(col_min)
                                             .spacing([col_gap, 6.0])
                                             .show(ui, |ui| {
-                                                for h in ["Date/Time", "Result", "Perp", "Side", "Exit Type", "Qty", "Entry → Exit", "Move", "Peak", "Hold", "Fees", "Net P&L", "Equity", "Exit Reason"] {
+                                                for h in ["Date/Time", "Result", "Perp", "Side", "Exit Type", "Qty", "Entry → Exit", "Move", "Peak", "Hold", "Fees", "Net P&L", "Start Eq → End Eq", "Exit Reason"] {
                                                     ui.label(RichText::new(h).size(12.0).strong().color(TEXT_MUTED));
                                                 }
                                                 ui.end_row();
-                                                for (idx, t) in snap.recent_closed_trades.iter().enumerate() {
+                                                for t in &snap.recent_closed_trades {
                                                     let rc = match t.result.as_str() {
                                                         "WIN" => GREEN,
                                                         "LOSS" => RED,
@@ -2043,7 +2043,14 @@ impl ScalperApp {
                                                         AMBER
                                                     };
                                                     let pk = if t.peak_bps > 0.0 { t.peak_bps } else { t.move_bps.max(0.0) };
-                                                    let eq_val = eq_history.get(idx).copied().unwrap_or(static_realized_eq);
+                                                    let (eq_txt, eq_col) = if t.entry_equity_usd > 0.0 && t.equity_snapshot_usd > 0.0 {
+                                                        let col = if t.equity_snapshot_usd >= t.entry_equity_usd { GREEN } else { RED };
+                                                        (format!("${:.2} → ${:.2}", t.entry_equity_usd, t.equity_snapshot_usd), col)
+                                                    } else if t.equity_snapshot_usd > 0.0 {
+                                                        (format!("${:.2}", t.equity_snapshot_usd), TEXT_PRI)
+                                                    } else {
+                                                        ("—".to_string(), TEXT_MUTED)
+                                                    };
                                                     ui.label(RichText::new(local_ts).size(12.5).monospace().color(TEXT_MUTED));
                                                     ui.label(RichText::new(&t.result).size(12.5).strong().monospace().color(rc));
                                                     ui.horizontal(|ui| {
@@ -2059,7 +2066,7 @@ impl ScalperApp {
                                                     ui.label(RichText::new(format!("{:.0}s", t.hold_seconds)).size(12.5).monospace());
                                                     ui.label(RichText::new(format!("${:.4}", t.total_fees_usd)).size(12.5).monospace().color(TEXT_MUTED));
                                                     ui.label(RichText::new(format!("${:+.4}", t.net_pnl_usd)).size(12.5).strong().monospace().color(rc));
-                                                    ui.label(RichText::new(format!("${:.4}", eq_val)).size(12.5).strong().monospace().color(TEXT_PRI));
+                                                    ui.label(RichText::new(eq_txt).size(12.5).strong().monospace().color(eq_col));
                                                     ui.label(RichText::new(&t.exit_reason).size(12.0).color(TEXT_MUTED));
                                                     ui.end_row();
                                                 }

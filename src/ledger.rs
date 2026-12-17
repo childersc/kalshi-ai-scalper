@@ -48,6 +48,8 @@ pub struct OpenPosition {
     pub best_favorable_bps: f64,
     pub ai_reason: String,
     pub trigger_reason: String,
+    #[serde(default)]
+    pub entry_equity_usd: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -75,7 +77,9 @@ pub struct ClosedTrade {
     #[serde(default)]
     pub peak_bps: f64, // Maximum Favorable Excursion (MFE) reached while trade was open
     #[serde(default)]
-    pub equity_snapshot_usd: f64, // Frozen account equity snapshot at the moment this trade closed
+    pub entry_equity_usd: f64, // Frozen account equity snapshot at trade entry
+    #[serde(default)]
+    pub equity_snapshot_usd: f64, // Frozen account equity snapshot at trade exit
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -120,6 +124,8 @@ pub struct PerformanceStats {
 struct LedgerData {
     paper_starting_bankroll_usd: f64,
     paper_cash_usd: f64,
+    #[serde(default)]
+    live_equity_usd: f64,
     open_positions: HashMap<String, OpenPosition>,
     executions: Vec<ExecutionRecord>,
     closed_trades: Vec<ClosedTrade>,
@@ -156,6 +162,14 @@ impl Ledger {
         };
         let _ = ledger.save();
         Ok(ledger)
+    }
+
+    pub fn set_live_equity(&self, equity_usd: f64) {
+        if equity_usd > 0.0 && equity_usd.is_finite() {
+            if let Ok(mut d) = self.inner.write() {
+                d.live_equity_usd = equity_usd;
+            }
+        }
     }
 
     fn pos_key(mode: &str, ticker: &str) -> String {
@@ -223,6 +237,11 @@ impl Ledger {
                         best_favorable_bps: 0.0,
                         ai_reason: rec.ai_reason.clone(),
                         trigger_reason: rec.trigger_reason.clone(),
+                        entry_equity_usd: if rec.mode == "PAPER" {
+                            round6(d.paper_cash_usd + margin_needed)
+                        } else {
+                            d.live_equity_usd
+                        },
                     }
                 }
             } else {
@@ -244,6 +263,11 @@ impl Ledger {
                     best_favorable_bps: 0.0,
                     ai_reason: rec.ai_reason.clone(),
                     trigger_reason: rec.trigger_reason.clone(),
+                    entry_equity_usd: if rec.mode == "PAPER" {
+                        round6(d.paper_cash_usd + margin_needed)
+                    } else {
+                        d.live_equity_usd
+                    },
                 }
             };
             d.open_positions.insert(key, pos.clone());
@@ -331,13 +355,6 @@ impl Ledger {
                 d.open_positions.insert(key, rem);
             }
 
-            let realized_so_far: f64 = d
-                .closed_trades
-                .iter()
-                .filter(|t| t.mode == rec.mode)
-                .map(|t| t.net_pnl_usd)
-                .sum::<f64>()
-                + net;
             let eq_snap = if rec.mode == "PAPER" {
                 let locked: f64 = d
                     .open_positions
@@ -346,8 +363,12 @@ impl Ledger {
                     .map(|p| p.margin_used_usd)
                     .sum();
                 round6(d.paper_cash_usd + locked)
+            } else if d.live_equity_usd > 0.0 {
+                round6(d.live_equity_usd)
+            } else if pos.entry_equity_usd > 0.0 {
+                round6(pos.entry_equity_usd + net)
             } else {
-                round6(d.paper_starting_bankroll_usd + realized_so_far)
+                0.0
             };
             let hold_sec = (rec.timestamp - pos.opened_at).num_milliseconds() as f64 / 1000.0;
             let closed = ClosedTrade {
@@ -371,6 +392,7 @@ impl Ledger {
                 exit_reason: rec.trigger_reason.clone(),
                 exit_style: rec.style.clone(),
                 peak_bps: pos.best_favorable_bps.max(move_bps).max(0.0),
+                entry_equity_usd: pos.entry_equity_usd,
                 equity_snapshot_usd: eq_snap,
             };
 

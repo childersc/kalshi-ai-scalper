@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-pub const APP_VERSION: &str = "4.5.6";
+pub const APP_VERSION: &str = "4.5.7";
 
 #[derive(Debug, Clone)]
 pub struct LogEntry {
@@ -781,6 +781,7 @@ impl Engine {
             g.live_maint_margin_usd = maint;
             g.last_balance_sync = Some(Instant::now());
             g.live_positions = positions;
+            self.ledger.set_live_equity(equity);
             if let Some(f) = fees {
                 for (k, v) in f.maker_fee_rates {
                     g.maker_fees_by_ticker.insert(k.to_uppercase(), v * 10_000.0);
