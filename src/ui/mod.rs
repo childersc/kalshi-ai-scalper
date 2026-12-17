@@ -2002,10 +2002,12 @@ impl ScalperApp {
                                         let avail_w = ui.available_width().max(800.0);
                                         let col_min = ((avail_w - 220.0) / 14.0).max(54.0);
                                         let col_gap = (avail_w / 68.0).clamp(12.0, 24.0);
-                                        let mut running_eq = snap.stats.equity_usd;
+                                        let static_realized_eq = snap.stats.starting_bankroll_usd + snap.stats.realized_net_pnl_usd;
+                                        let mut running_eq = static_realized_eq;
                                         let mut eq_history = Vec::with_capacity(snap.recent_closed_trades.len());
                                         for t in &snap.recent_closed_trades {
-                                            eq_history.push(running_eq);
+                                            let snap_eq = if t.equity_snapshot_usd > 0.0 { t.equity_snapshot_usd } else { running_eq };
+                                            eq_history.push(snap_eq);
                                             running_eq -= t.net_pnl_usd;
                                         }
                                         egui::Grid::new("closed_trades_grid")
@@ -2041,7 +2043,7 @@ impl ScalperApp {
                                                         AMBER
                                                     };
                                                     let pk = if t.peak_bps > 0.0 { t.peak_bps } else { t.move_bps.max(0.0) };
-                                                    let eq_val = eq_history.get(idx).copied().unwrap_or(snap.stats.equity_usd);
+                                                    let eq_val = eq_history.get(idx).copied().unwrap_or(static_realized_eq);
                                                     ui.label(RichText::new(local_ts).size(12.5).monospace().color(TEXT_MUTED));
                                                     ui.label(RichText::new(&t.result).size(12.5).strong().monospace().color(rc));
                                                     ui.horizontal(|ui| {
@@ -2068,10 +2070,11 @@ impl ScalperApp {
                                     let avail_w = ui.available_width().max(800.0);
                                     let col_min = ((avail_w - 180.0) / 11.0).max(62.0);
                                     let col_gap = (avail_w / 58.0).clamp(12.0, 24.0);
-                                    let mut running_eq = snap.stats.equity_usd;
+                                    let mut running_eq = snap.stats.starting_bankroll_usd + snap.stats.realized_net_pnl_usd;
                                     let mut closed_timeline: Vec<(i64, f64)> = Vec::with_capacity(snap.recent_closed_trades.len());
                                     for t in &snap.recent_closed_trades {
-                                        closed_timeline.push((t.closed_at.timestamp_millis(), running_eq));
+                                        let snap_eq = if t.equity_snapshot_usd > 0.0 { t.equity_snapshot_usd } else { running_eq };
+                                        closed_timeline.push((t.closed_at.timestamp_millis(), snap_eq));
                                         running_eq -= t.net_pnl_usd;
                                     }
                                     egui::Grid::new("execs_grid").striped(true).min_col_width(col_min).spacing([col_gap, 6.0]).show(ui, |ui| {

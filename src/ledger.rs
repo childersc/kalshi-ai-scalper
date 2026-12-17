@@ -74,6 +74,8 @@ pub struct ClosedTrade {
     pub exit_style: String, // MAKER, TAKER, SYNC
     #[serde(default)]
     pub peak_bps: f64, // Maximum Favorable Excursion (MFE) reached while trade was open
+    #[serde(default)]
+    pub equity_snapshot_usd: f64, // Frozen account equity snapshot at the moment this trade closed
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -329,6 +331,24 @@ impl Ledger {
                 d.open_positions.insert(key, rem);
             }
 
+            let realized_so_far: f64 = d
+                .closed_trades
+                .iter()
+                .filter(|t| t.mode == rec.mode)
+                .map(|t| t.net_pnl_usd)
+                .sum::<f64>()
+                + net;
+            let eq_snap = if rec.mode == "PAPER" {
+                let locked: f64 = d
+                    .open_positions
+                    .values()
+                    .filter(|p| p.mode == "PAPER")
+                    .map(|p| p.margin_used_usd)
+                    .sum();
+                round6(d.paper_cash_usd + locked)
+            } else {
+                round6(d.paper_starting_bankroll_usd + realized_so_far)
+            };
             let hold_sec = (rec.timestamp - pos.opened_at).num_milliseconds() as f64 / 1000.0;
             let closed = ClosedTrade {
                 id: format!("TR-{}", seq),
@@ -351,6 +371,7 @@ impl Ledger {
                 exit_reason: rec.trigger_reason.clone(),
                 exit_style: rec.style.clone(),
                 peak_bps: pos.best_favorable_bps.max(move_bps).max(0.0),
+                equity_snapshot_usd: eq_snap,
             };
 
             d.closed_trades.insert(0, closed.clone());
