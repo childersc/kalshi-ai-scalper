@@ -2000,18 +2000,24 @@ impl ScalperApp {
                                         ui.label(RichText::new("No closed trades yet. Click Start Bot or run a quick paper scalp!").size(12.5).color(TEXT_MUTED));
                                     } else {
                                         let avail_w = ui.available_width().max(800.0);
-                                        let col_min = ((avail_w - 220.0) / 13.0).max(58.0);
-                                        let col_gap = (avail_w / 65.0).clamp(14.0, 26.0);
+                                        let col_min = ((avail_w - 220.0) / 14.0).max(54.0);
+                                        let col_gap = (avail_w / 68.0).clamp(12.0, 24.0);
+                                        let mut running_pnl = snap.stats.realized_net_pnl_usd;
+                                        let mut cum_pnls = Vec::with_capacity(snap.recent_closed_trades.len());
+                                        for t in &snap.recent_closed_trades {
+                                            cum_pnls.push(running_pnl);
+                                            running_pnl -= t.net_pnl_usd;
+                                        }
                                         egui::Grid::new("closed_trades_grid")
                                             .striped(true)
                                             .min_col_width(col_min)
                                             .spacing([col_gap, 6.0])
                                             .show(ui, |ui| {
-                                                for h in ["Date/Time", "Result", "Perp", "Side", "Exit Type", "Qty", "Entry → Exit", "Move", "Peak", "Hold", "Fees", "Net P&L", "Exit Reason"] {
+                                                for h in ["Date/Time", "Result", "Perp", "Side", "Exit Type", "Qty", "Entry → Exit", "Move", "Peak", "Hold", "Fees", "Net P&L", "Cum. P&L", "Exit Reason"] {
                                                     ui.label(RichText::new(h).size(12.0).strong().color(TEXT_MUTED));
                                                 }
                                                 ui.end_row();
-                                                for t in &snap.recent_closed_trades {
+                                                for (idx, t) in snap.recent_closed_trades.iter().enumerate() {
                                                     let rc = match t.result.as_str() {
                                                         "WIN" => GREEN,
                                                         "LOSS" => RED,
@@ -2035,6 +2041,7 @@ impl ScalperApp {
                                                         AMBER
                                                     };
                                                     let pk = if t.peak_bps > 0.0 { t.peak_bps } else { t.move_bps.max(0.0) };
+                                                    let cpnl = cum_pnls.get(idx).copied().unwrap_or(0.0);
                                                     ui.label(RichText::new(local_ts).size(12.5).monospace().color(TEXT_MUTED));
                                                     ui.label(RichText::new(&t.result).size(12.5).strong().monospace().color(rc));
                                                     ui.horizontal(|ui| {
@@ -2050,6 +2057,7 @@ impl ScalperApp {
                                                     ui.label(RichText::new(format!("{:.0}s", t.hold_seconds)).size(12.5).monospace());
                                                     ui.label(RichText::new(format!("${:.4}", t.total_fees_usd)).size(12.5).monospace().color(TEXT_MUTED));
                                                     ui.label(RichText::new(format!("${:+.4}", t.net_pnl_usd)).size(12.5).strong().monospace().color(rc));
+                                                    ui.label(RichText::new(format!("${:+.4}", cpnl)).size(12.5).strong().monospace().color(if cpnl >= 0.0 { GREEN } else { RED }));
                                                     ui.label(RichText::new(&t.exit_reason).size(12.0).color(TEXT_MUTED));
                                                     ui.end_row();
                                                 }
@@ -2058,10 +2066,16 @@ impl ScalperApp {
                                 }
                                 BottomTab::Executions => {
                                     let avail_w = ui.available_width().max(800.0);
-                                    let col_min = ((avail_w - 180.0) / 10.0).max(68.0);
-                                    let col_gap = (avail_w / 55.0).clamp(14.0, 26.0);
+                                    let col_min = ((avail_w - 180.0) / 11.0).max(62.0);
+                                    let col_gap = (avail_w / 58.0).clamp(12.0, 24.0);
+                                    let mut running_pnl = snap.stats.realized_net_pnl_usd;
+                                    let mut closed_timeline: Vec<(i64, f64)> = Vec::with_capacity(snap.recent_closed_trades.len());
+                                    for t in &snap.recent_closed_trades {
+                                        closed_timeline.push((t.closed_at.timestamp_millis(), running_pnl));
+                                        running_pnl -= t.net_pnl_usd;
+                                    }
                                     egui::Grid::new("execs_grid").striped(true).min_col_width(col_min).spacing([col_gap, 6.0]).show(ui, |ui| {
-                                        for h in ["Date/Time", "Mode", "Action", "Perp", "Side", "Style", "Qty", "Price", "Fee", "Reason"] {
+                                        for h in ["Date/Time", "Mode", "Action", "Perp", "Side", "Style", "Qty", "Price", "Fee", "Cum. P&L", "Reason"] {
                                             ui.label(RichText::new(h).size(12.0).strong().color(TEXT_MUTED));
                                         }
                                         ui.end_row();
@@ -2071,6 +2085,12 @@ impl ScalperApp {
                                                 .with_timezone(&chrono::Local)
                                                 .format("%m/%d %H:%M:%S")
                                                 .to_string();
+                                            let e_ms = e.timestamp.timestamp_millis();
+                                            let cpnl = closed_timeline
+                                                .iter()
+                                                .find(|(ts, _)| *ts <= e_ms)
+                                                .map(|(_, v)| *v)
+                                                .unwrap_or(running_pnl);
                                             ui.label(RichText::new(local_ts).size(12.5).monospace().color(TEXT_MUTED));
                                             ui.label(RichText::new(&e.mode).size(12.5).monospace());
                                             ui.label(RichText::new(&e.action).size(12.5).monospace());
@@ -2083,6 +2103,7 @@ impl ScalperApp {
                                             ui.label(RichText::new(format!("{:.2}", e.qty)).size(12.5).monospace());
                                             ui.label(RichText::new(format!("${:.4}", e.price)).size(12.5).monospace());
                                             ui.label(RichText::new(format!("${:.4}", e.fee_usd)).size(12.5).monospace());
+                                            ui.label(RichText::new(format!("${:+.4}", cpnl)).size(12.5).strong().monospace().color(if cpnl >= 0.0 { GREEN } else { RED }));
                                             ui.label(RichText::new(&e.trigger_reason).size(12.0).color(TEXT_MUTED));
                                             ui.end_row();
                                         }
