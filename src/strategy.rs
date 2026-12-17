@@ -918,6 +918,24 @@ pub fn evaluate_position_exit(
         };
     }
 
+    // Auto Break-Even Stop: once a trade gets >= 70% of the way to Take Profit,
+    // automatically move the stop to fee-cleared break-even so a near-miss TP never turns into a full SL loss!
+    let be_arm_bps = cfg.take_profit_bps * 0.70;
+    let be_floor_bps = (cfg.default_maker_fee_bps + cfg.default_taker_fee_bps + 2.0)
+        .min(cfg.take_profit_bps * 0.45);
+    if be_arm_bps > 0.0 && pos.best_favorable_bps >= be_arm_bps && pnl_bps <= be_floor_bps {
+        return ExitDecision {
+            should_exit: true,
+            exit_price: exit_px,
+            use_taker: true,
+            unrealized_bps: pnl_bps,
+            reason: format!(
+                "Auto Break-Even Stop (peaked {:+.1} bps >= 70% TP, locked {:+.1} bps)",
+                pos.best_favorable_bps, pnl_bps
+            ),
+        };
+    }
+
     // Fee-aware profit-locking trailing stop: only arms and fires strictly above round-trip fees
     // so a winning trade never gets closed by the trailing stop at a net fee loss.
     let min_profitable_trail_bps = cfg.default_maker_fee_bps + cfg.default_taker_fee_bps + 4.0;

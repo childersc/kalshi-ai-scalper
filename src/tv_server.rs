@@ -60,6 +60,7 @@ struct ActivePosDto {
     opened_at: i64,
     unrealized_bps: f64,
     unrealized_pnl_usd: f64,
+    be_armed: bool,
 }
 
 #[derive(Serialize)]
@@ -546,7 +547,19 @@ async fn build_payload(
             } else {
                 pos.entry_price * (1.0 - snap.config.take_profit_bps / 10_000.0)
             };
-            let sl_price = if is_long {
+            let be_arm_bps = snap.config.take_profit_bps * 0.70;
+            let be_armed = be_arm_bps > 0.0 && pos.best_favorable_bps >= be_arm_bps;
+            let be_floor_bps = (snap.config.default_maker_fee_bps
+                + snap.config.default_taker_fee_bps
+                + 2.0)
+                .min(snap.config.take_profit_bps * 0.45);
+            let sl_price = if be_armed {
+                if is_long {
+                    pos.entry_price * (1.0 + be_floor_bps / 10_000.0)
+                } else {
+                    pos.entry_price * (1.0 - be_floor_bps / 10_000.0)
+                }
+            } else if is_long {
                 pos.entry_price * (1.0 - snap.config.stop_loss_bps / 10_000.0)
             } else {
                 pos.entry_price * (1.0 + snap.config.stop_loss_bps / 10_000.0)
@@ -560,6 +573,7 @@ async fn build_payload(
                 opened_at: pos.opened_at.timestamp(),
                 unrealized_bps: pos.unrealized_bps,
                 unrealized_pnl_usd: pos.unrealized_pnl_usd,
+                be_armed,
             }
         });
 
@@ -1204,7 +1218,7 @@ async function refresh() {
         const p = data.active_pos;
         if (p.entry_price > 0) priceLines.push(candleSeries.createPriceLine({ price: p.entry_price, color: '#3b82f6', lineWidth: 2, lineStyle: 0, axisLabelVisible: true, title: `ENTRY ${p.side}` }));
         if (p.tp_price > 0) priceLines.push(candleSeries.createPriceLine({ price: p.tp_price, color: '#22c55e', lineWidth: 2, lineStyle: 2, axisLabelVisible: true, title: 'TP' }));
-        if (p.sl_price > 0) priceLines.push(candleSeries.createPriceLine({ price: p.sl_price, color: '#ef4444', lineWidth: 2, lineStyle: 2, axisLabelVisible: true, title: 'SL' }));
+        if (p.sl_price > 0) priceLines.push(candleSeries.createPriceLine({ price: p.sl_price, color: p.be_armed ? '#f59e0b' : '#ef4444', lineWidth: 2, lineStyle: 2, axisLabelVisible: true, title: p.be_armed ? 'BE STOP' : 'SL' }));
       }
       if (data.pending && data.pending.price > 0) {
         priceLines.push(candleSeries.createPriceLine({ price: data.pending.price, color: '#38bdf8', lineWidth: 2, lineStyle: 3, axisLabelVisible: true, title: `LIMIT ${data.pending.side}` }));
