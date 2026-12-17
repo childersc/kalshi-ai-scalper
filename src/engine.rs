@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-pub const APP_VERSION: &str = "4.5.0";
+pub const APP_VERSION: &str = "4.5.1";
 
 #[derive(Debug, Clone)]
 pub struct LogEntry {
@@ -1679,16 +1679,21 @@ impl Engine {
         // Hard Range Guard for all automated entries (blocks mid-range & wrong-edge entries across Quant, Hybrid, AI, AND Multi-Scanner!)
         if qty_override == 0.0 {
             let tkr_key = mkt.ticker.to_uppercase();
-            let (htf_opt, snap_opt) = {
+            let (htf_opt, htf_trend_opt, snap_opt) = {
                 let g = self.inner.read().unwrap();
                 let htf = g.htf_ranges.get(&tkr_key).copied();
+                let htf_t = g.htf_trends.get(&tkr_key).copied();
                 let s = if g.last_snap.ticker.eq_ignore_ascii_case(&mkt.ticker) {
                     Some(g.last_snap.clone())
                 } else {
                     None
                 };
-                (htf, s)
+                (htf, htf_t, s)
             };
+            let is_trending = htf_trend_opt
+                .map(|b| b.abs() >= 6.0)
+                .unwrap_or_else(|| snap_opt.as_ref().map(|s| s.macro_trend != "FLAT").unwrap_or(false));
+            if !is_trending {
             if let Some((rh, rl)) = htf_opt {
                 let span = (rh - rl).max(0.0);
                 let width_bps = if target_price > 0.0 { (span / target_price) * 10_000.0 } else { 0.0 };
@@ -1738,6 +1743,7 @@ impl Engine {
                         ));
                     }
                 }
+            }
             }
         }
 
