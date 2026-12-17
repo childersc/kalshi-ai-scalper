@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-pub const APP_VERSION: &str = "4.5.5";
+pub const APP_VERSION: &str = "4.5.6";
 
 #[derive(Debug, Clone)]
 pub struct LogEntry {
@@ -444,6 +444,11 @@ impl Engine {
         let min_fee_positive_tp = (updated_cfg.default_taker_fee_bps + updated_cfg.default_maker_fee_bps + 6.0).max(20.0);
         if updated_cfg.take_profit_bps < min_fee_positive_tp {
             updated_cfg.take_profit_bps = min_fee_positive_tp;
+        }
+        // Guarantee positive Risk:Reward (SL can never exceed 85% of TP)
+        let max_rr_sl = (updated_cfg.take_profit_bps * 0.85).max(16.0);
+        if updated_cfg.stop_loss_bps > max_rr_sl {
+            updated_cfg.stop_loss_bps = (max_rr_sl * 10.0).round() / 10.0;
         }
         self.cfg_store.save(&updated_cfg)?;
 
