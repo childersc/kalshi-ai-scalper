@@ -54,6 +54,51 @@ impl PerpMarket {
     pub fn vol_24h_usd(&self) -> f64 {
         parse_f64(&self.volume_24h_notional_value_dollars)
     }
+
+    /// Returns the human-readable underlying asset price (e.g. $45,821 for KXBTCPERP)
+    /// matching what Kalshi Pro displays, while keeping raw bid/ask for order placement.
+    pub fn underlying_display_price(&self) -> f64 {
+        let bid = self.bid_f64();
+        let ref_px = self.ref_price_f64();
+        // If Kalshi already supplies a full-scale reference price, use it directly
+        if ref_px > 0.0 && bid > 0.0 && ref_px / bid > 2.0 {
+            return ref_px;
+        }
+        let base = if bid > 0.0 { bid } else { parse_f64(&self.price) };
+        if base <= 0.0 {
+            return 0.0;
+        }
+        let t = self.ticker.to_uppercase();
+        let scale = if t.contains("BTC") {
+            10_000.0
+        } else if t.contains("ETH") || t.contains("GOLD") || t.contains("XAU") {
+            1_000.0
+        } else if t.contains("USTECH") || t.contains("NAS100") || t.contains("NDX") {
+            10_000.0
+        } else if t.contains("US500") || t.contains("SP500") || t.contains("SPX") {
+            500.0
+        } else if t.contains("SILVER") || t.contains("XAG") || t.contains("MU") {
+            10.0
+        } else if t.contains("NVDA") {
+            50.0
+        } else {
+            1.0
+        };
+        base * scale
+    }
+
+    pub fn format_underlying_price(&self) -> String {
+        let p = self.underlying_display_price();
+        if p <= 0.0 {
+            "-".to_string()
+        } else if p >= 1000.0 {
+            format!("${:.0}", p)
+        } else if p >= 100.0 {
+            format!("${:.2}", p)
+        } else {
+            format!("${:.4}", p)
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

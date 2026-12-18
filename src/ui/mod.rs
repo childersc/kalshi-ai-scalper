@@ -694,10 +694,7 @@ impl ScalperApp {
                                 .all_markets
                                 .iter()
                                 .find(|m| m.ticker.eq_ignore_ascii_case(tkr))
-                                .map(|m| {
-                                    let p = m.bid_f64();
-                                    if p > 0.0 { format!("${:.4}", p) } else { "-".into() }
-                                })
+                                .map(|m| m.format_underlying_price())
                                 .unwrap_or_else(|| "-".into());
 
                             let fill = if is_enabled {
@@ -928,7 +925,7 @@ impl ScalperApp {
                                     icons::draw_leverage_pill(ui, m.leverage_estimate);
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                         ui.label(
-                                            RichText::new(format!("${:.4}", m.bid_f64()))
+                                            RichText::new(m.format_underlying_price())
                                                 .small()
                                                 .monospace()
                                                 .color(GREEN),
